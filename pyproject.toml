@@ -15,15 +15,14 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "sse-starlette>=2.1",
     "anthropic>=0.40",
-    "acryl-datahub[sql-parser]>=1.0",
+    "acryl-datahub[sql-parser]>=1.9.0.8",
     "python-dotenv>=1.0",
     "httpx>=0.27",
     "requests>=2.32",
     "pytest>=8.3",
     "tenacity>=9.0",
     "mcp>=2.3.0",
-    "sqlparse>=0.5.5",
-    "datahub-agent-context>=1.6.0.8.post1",
+    "sqlparse>=0.6.1",
 ]
 
 [project.optional-dependencies]
@@ -51,6 +50,7 @@ build-backend = "hatchling.build"
 packages = ["backend/blackbox"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["pipeline/invariants", "tests"]
 addopts = "-q"
 

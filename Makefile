@@ -1,24 +1,24 @@
 # BlackBox — Autonomous Data Incident Response
-UV := uv run
+UV := uv run --frozen
 
 .PHONY: judge-check setup demo-reset demo-healthy build test baselines datahub-up datahub-setup ingest api frontend demo-run evals e2e
 
 setup:
-	uv sync
-	cd frontend && npm install
+	uv sync --frozen
+	cd frontend && npm ci
 
 ## -- demo data stack ---------------------------------------------------------
 
-demo-reset:
-	git checkout -- pipeline/transforms/ 2>/dev/null || true
-	rm -f pipeline/transforms/*.sql.orig
+.PHONY: restore-demo-transform
+restore-demo-transform:
+	$(UV) python -c "from blackbox.repair import restore_demo_transform; from blackbox.store import store; restore_demo_transform(store)"
+
+demo-reset: restore-demo-transform
 	$(UV) python pipeline/generate_sources.py --mode incident
 	$(UV) python pipeline/run.py
-	rm -f data/incidents/inc_*.json data/incidents/*.transcript.jsonl
+	$(UV) python -c "from blackbox.store import store; store.clear_all()"
 
-demo-healthy:
-	git checkout -- pipeline/transforms/ 2>/dev/null || true
-	rm -f pipeline/transforms/*.sql.orig
+demo-healthy: restore-demo-transform
 	$(UV) python pipeline/generate_sources.py --mode healthy
 	$(UV) python pipeline/run.py
 
@@ -34,8 +34,10 @@ baselines:
 ## -- DataHub -----------------------------------------------------------------
 
 datahub-up:
-	DOCKER_HOST=$${DOCKER_HOST:-unix://$$HOME/.colima/default/docker.sock} \
-		datahub docker quickstart --version v1.7.0
+	@if [ -z "$$DOCKER_HOST" ] && [ -S "$$HOME/.colima/default/docker.sock" ]; then \
+		export DOCKER_HOST="unix://$$HOME/.colima/default/docker.sock"; \
+	fi; \
+	datahub docker quickstart --version v1.7.0
 
 # Mints a PAT, writes it to .env, ingests the pipeline metadata, verifies round-trip.
 datahub-setup:
@@ -50,19 +52,19 @@ api:
 	$(UV) uvicorn blackbox.api:app --port 8400 --app-dir backend
 
 frontend:
-	cd frontend && npm run dev
+	cd frontend && npm run dev -- --hostname 127.0.0.1
 
 # Start both services (Ctrl-C stops both). For the demo, run `make demo-reset` first.
 demo-run:
 	@trap 'kill 0' INT TERM; \
 	$(UV) uvicorn blackbox.api:app --port 8400 --app-dir backend & \
-	(cd frontend && npm run dev) & \
+	(cd frontend && npm run dev -- --hostname 127.0.0.1) & \
 	wait
 
 ## -- verification -------------------------------------------------------------
 
 # Deterministic, keyless proof path for judges — same evidence CI runs.
-# No Anthropic key, no live DataHub, no remote. Restores the incident fixture.
+# No Anthropic key, no live DataHub, no remote. Uses a temporary fixture.
 judge-check:
 	bash scripts/judge_check.sh
 
@@ -70,4 +72,5 @@ evals:
 	$(UV) python -m evals.run_evals
 
 e2e:
-	cd frontend && npx playwright test
+	cd frontend && NEXT_PUBLIC_BLACKBOX_API_URL=http://127.0.0.1:8400 NEXT_TELEMETRY_DISABLED=1 npm run build
+	$(UV) pytest tests/e2e_review.py

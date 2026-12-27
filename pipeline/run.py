@@ -5,6 +5,7 @@ and `marts`, and writes data/warehouse/metric_snapshot.json. Fully idempotent.
 """
 
 import json
+import re
 from pathlib import Path
 
 import duckdb
@@ -52,6 +53,33 @@ RAW_TABLES = {
 }
 
 
+def lock_connection(con: duckdb.DuckDBPyConnection) -> None:
+    """Apply the same execution limits to the warehouse and offline probes."""
+    con.execute("SET enable_external_access=false")
+    con.execute("SET memory_limit='512MB'")
+    con.execute("SET threads=2")
+    con.execute("SET lock_configuration=true")
+
+
+def run_transform(con: duckdb.DuckDBPyConnection, name: str, sql: str) -> None:
+    """Each file builds exactly one known table. DuckDB enforces the I/O boundary."""
+    if name not in TRANSFORM_ORDER:
+        raise ValueError(f"Unknown transform {name}")
+    schema = "staging" if name.startswith("stg_") else "marts"
+    target = f"{schema}.{Path(name).stem}"
+    statements = con.extract_statements(sql)
+    header = (
+        r"\s*(?:--[^\r\n]*[\r\n]\s*)*CREATE\s+OR\s+REPLACE\s+TABLE\s+"
+        + re.escape(target) + r"\s+AS\s+(SELECT|WITH)\b"
+    )
+    if (
+        len(statements) != 1 or statements[0].type.name != "CREATE"
+        or not re.match(header, sql, flags=re.ASCII | re.IGNORECASE)
+    ):
+        raise ValueError(f"{name} must contain one CREATE OR REPLACE TABLE {target} AS query")
+    con.execute(statements[0])
+
+
 def build(sources_dir: Path, warehouse_dir: Path) -> dict:
     warehouse_dir.mkdir(parents=True, exist_ok=True)
     db_path = warehouse_dir / "blackbox.duckdb"
@@ -78,9 +106,12 @@ def build(sources_dir: Path, warehouse_dir: Path) -> dict:
                 [str(csv_path)],
             )
 
+        # Only the fixed imports above need file access. Lock this connection
+        # before executing any SQL that could have been suggested by a model.
+        lock_connection(con)
         transforms_dir = Path(__file__).resolve().parent / "transforms"
         for name in TRANSFORM_ORDER:
-            con.execute((transforms_dir / name).read_text())
+            run_transform(con, name, (transforms_dir / name).read_text())
 
         metric = con.execute(
             "SELECT kpi_day, revenue, trailing_28d_median_revenue, anomaly_ratio "

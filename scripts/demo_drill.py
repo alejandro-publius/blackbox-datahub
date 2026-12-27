@@ -1,25 +1,27 @@
 """End-to-end browser drill of the judge-facing demo flow.
 
 Drives the real UI (frontend :3000 + backend :8400 + DataHub :9002) through:
-intake → investigate → root cause → repair & verify → resolution → reset,
-capturing screenshots into docs/screenshots/ and failing on console errors.
+intake → investigate → root cause → review draft → verify → resolution → reset,
+capturing screenshots in a new ignored directory and failing on console errors.
 
-Run: uv run python scripts/demo_drill.py  (services must be up; warehouse in incident mode)
+Run interactively with the services up and the warehouse in incident mode.
+The operator must review the draft before continuing.
 """
 
 from __future__ import annotations
 
 import re
 import sys
+import tempfile
 import time
+from getpass import getpass
 from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-SHOTS = ROOT / "docs" / "screenshots"
-SHOTS.mkdir(parents=True, exist_ok=True)
+SHOTS: Path
 
 APP = "http://localhost:3000"
 DATAHUB = "http://localhost:9002"
@@ -69,7 +71,18 @@ def click_button(page, patterns: list[str], timeout: int = 15000) -> None:
     raise AssertionError(f"no clickable button matched {patterns}")
 
 
+def unlock(page) -> None:
+    token = page.get_by_label("Operator token")
+    token.wait_for(state="visible")
+    token.fill(getpass("Local operator token: "))
+    page.get_by_role("button", name="Continue", exact=True).click()
+
+
 def main() -> int:
+    global SHOTS
+    (ROOT / "tmp").mkdir(exist_ok=True)
+    SHOTS = Path(tempfile.mkdtemp(dir=ROOT / "tmp", prefix="demo-drill-"))
+    print(f"Saving screenshots in {SHOTS}")
     resume = "--resume" in sys.argv  # continue an incident already at ROOT_CAUSE_CONFIRMED
     failures: list[str] = []
     with sync_playwright() as p:
@@ -101,6 +114,7 @@ def main() -> int:
             page.wait_for_timeout(800)
             # dialog with prefilled report; submit it
             click_button(page, [r"start", r"investigate", r"report", r"submit"])
+            unlock(page)
 
             print("ACT 3 — live investigation → root cause")
             page.wait_for_timeout(15000)
@@ -138,13 +152,24 @@ def main() -> int:
             except Exception as e:
                 failures.append(f"datahub ACTIVE incident capture failed: {e}")
 
-        print("ACT 4 — repair & verify")
+        print("ACT 4 — draft, review and verify")
         # Two Repair buttons exist: the top-bar one is BEHIND the overlay backdrop
         # (pointer events blocked → click times out); the overlay card's own CTA is
         # last in DOM and clickable.
-        page.get_by_role("button", name=re.compile(r"repair\s*&?\s*verify", re.I)).last.click(
+        page.get_by_role("button", name="Draft repair").last.click(
             timeout=15000
         )
+        if resume:
+            unlock(page)
+        dialog = page.get_by_role("dialog", name="Review SQL repair")
+        dialog.wait_for(timeout=INVESTIGATION_TIMEOUT_MS)
+        dialog.locator("summary").click()
+        print(dialog.inner_text())
+        if input("Review the full SQL and destination above. Type approve to proceed: ") != "approve":
+            dialog.get_by_role("button", name="Decline").click()
+            print("Stopped before verification.")
+            return 1
+        dialog.get_by_role("button", name="Approve and verify").click()
         try:
             page.get_by_text(re.compile(r"INCIDENT RESOLVED", re.I)).first.wait_for(
                 state="visible", timeout=INVESTIGATION_TIMEOUT_MS
@@ -187,6 +212,13 @@ def main() -> int:
             failures.append(f"datahub remediation capture failed: {e}")
 
         print("ACT 6 — reset returns to broken state")
+        if input(
+            "Rebuild the fixture, clear local records, close active DataHub demo incidents, "
+            "and remove generated demo notes and tags? Type reset to proceed: "
+        ) != "reset":
+            print("Keeping the verified local fixture.")
+            return 0 if not failures else 1
+        page.once("dialog", lambda dialog: dialog.accept())
         click_button(page, [r"reset"])
         page.wait_for_timeout(2000)
         try:
@@ -208,7 +240,7 @@ def main() -> int:
         for f in failures:
             print(" -", f)
         return 1
-    print("\n✅ demo drill passed end-to-end; screenshots in docs/screenshots/")
+    print(f"\nDemo drill passed. Screenshots saved in {SHOTS}")
     return 0
 
 

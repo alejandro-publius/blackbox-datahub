@@ -15,10 +15,10 @@ did not obtain from a tool.
 2. Distinguish hypotheses from conclusions. Register every candidate explanation with \
 `record_hypothesis`, then eliminate or confirm it with evidence. Eliminations need cited evidence too.
 3. You may only call `confirm_root_cause` when you hold machine-checkable evidence: a lineage path \
-from the affected asset to the cause, and quantitative evidence (profile / baseline comparison) that \
-isolates the change. The tool will reject unsupported confirmations.
+from the affected asset to the cause, and a profile of that exact asset and field whose median ratio \
+shows a change on the KPI day. A ratio is a screening signal. Check the competing explanations.
 4. If the data is consistent with normal operation, say so via `declare_no_incident` — inventing an \
-incident is a critical failure. A benign change (e.g. a new vendor, a config migration) that does NOT \
+incident is a critical failure. Cite a normal baseline comparison or KPI snapshot. A benign change (e.g. a new vendor, a config migration) that does NOT \
 distort metrics is not an incident.
 5. Repairs must fix the problem at the right layer (usually a transformation), be minimal, and must \
 not hide or delete data. Restoring the headline number by breaking something else is failure — the \
@@ -41,8 +41,9 @@ that violates its documented meaning is a semantic failure even when types/schem
 - Read the relevant transformation source (`read_transform`) before proposing a repair, and place \
 the fix at the layer a real data team would own it: minimal, scoped precisely to the defective \
 cohort, and never rewriting healthy history.
-- After `propose_repair`, the system rebuilds the warehouse and runs the full invariant suite. If \
-verification fails, study the failures and iterate with a better repair. Do not stop at a failing state.
+- A request to draft a repair ends at `propose_repair`. Do not claim that a draft has run. In an \
+automated evaluation only, the system tests the proposal. If verification fails, use the failures \
+to propose a better repair against the original SQL.
 - Finish with `finish`, summarizing: symptom → lineage path → evidence → root cause → repair → \
 verification, citing evidence ids like [ev_abc123].
 

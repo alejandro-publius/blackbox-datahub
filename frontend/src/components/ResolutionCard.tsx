@@ -8,6 +8,7 @@ import {
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
+  TriangleAlert,
   X,
 } from "lucide-react";
 import { DiffView } from "@/components/DiffView";
@@ -50,7 +51,25 @@ export function ResolutionCard({
   finalSummary?: string;
   onDismiss?: () => void;
 }) {
-  const allPassed = testsAfter ? testsAfter.failed === 0 : false;
+  // A stored incident can predate today's verification policy. Show what
+  // the recorded checks support, even if the historic stage was optimistic.
+  const allPassed =
+    testsAfter?.total === 32 &&
+    testsAfter.passed === testsAfter.total &&
+    testsAfter.failed === 0 &&
+    testsAfter.failures.length === 0;
+  const verified =
+    allPassed &&
+    patch?.status === "verified" &&
+    metricAfter?.status === "ok" &&
+    Number.isFinite(metricAfter.revenue) && metricAfter.revenue > 0 &&
+    Number.isFinite(metricAfter.expected_revenue) && metricAfter.expected_revenue > 0 &&
+    metricAfter.revenue / metricAfter.expected_revenue >= 0.8 &&
+    metricAfter.revenue / metricAfter.expected_revenue <= 1.3 &&
+    metricAfter.anomaly_ratio >= 0.8 &&
+    metricAfter.anomaly_ratio <= 1.3;
+  const resolved =
+    verified && !!gitArtifact?.commit && writeback?.status === "complete" && !!writeback.incident_urn;
 
   return (
     <motion.div
@@ -58,7 +77,12 @@ export function ResolutionCard({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 24 }}
       transition={{ duration: 0.25, ease: "easeOut" }}
-      className="relative rounded-xl border-2 border-emerald-400/50 bg-zinc-900 p-5 shadow-[0_0_50px_-14px_rgba(16,217,154,0.3)]"
+      className={cn(
+        "relative rounded-xl border-2 bg-zinc-900 p-5",
+        resolved
+          ? "border-emerald-400/50 shadow-[0_0_50px_-14px_rgba(16,217,154,0.3)]"
+          : "border-amber-400/50",
+      )}
     >
       {onDismiss && (
         <button
@@ -73,10 +97,10 @@ export function ResolutionCard({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3 pr-6">
-        <div className="flex items-center gap-2.5 text-emerald-400">
-          <CircleCheck className="size-6" />
+        <div className={cn("flex items-center gap-2.5", resolved ? "text-emerald-400" : "text-amber-400")}>
+          {resolved ? <CircleCheck className="size-6" /> : <TriangleAlert className="size-6" />}
           <span className="text-lg font-bold tracking-[0.18em]">
-            INCIDENT RESOLVED
+            {resolved ? "INCIDENT RESOLVED" : verified ? "REPAIR VERIFIED" : "VERIFICATION INCOMPLETE"}
           </span>
         </div>
         {testsAfter && (
@@ -92,6 +116,14 @@ export function ResolutionCard({
           </span>
         )}
       </div>
+
+      {!resolved && (
+        <p className="mt-3 text-sm text-amber-200" role="status">
+          {verified
+            ? "DataHub writeback is incomplete. Check the incident record before closing."
+            : "This record needs a verified patch, all 32 invariants and a KPI between 0.8× and 1.3× expected."}
+        </p>
+      )}
 
       {(metricBefore || metricAfter) && (
         <div className="mt-4 flex flex-wrap items-center gap-4 rounded-lg border border-zinc-800 bg-zinc-950 px-4 py-3">
@@ -201,7 +233,7 @@ export function ResolutionCard({
           </div>
           <span
             className={
-              writeback.status === "complete"
+              writeback.status === "complete" && writeback.incident_urn
                 ? "shrink-0 rounded border border-emerald-400/40 bg-emerald-400/10 px-1.5 py-px font-mono text-[10px] font-semibold text-emerald-400"
                 : "shrink-0 rounded border border-amber-400/40 bg-amber-400/10 px-1.5 py-px font-mono text-[10px] font-semibold text-amber-400"
             }

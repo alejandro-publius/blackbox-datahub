@@ -1,18 +1,35 @@
 """Unit tests for the incident engine's honesty gates: stage ordering, evidence-gated
 root-cause confirmation, repair path safety, and read-only SQL enforcement."""
 
+import json
+
 import pytest
 
 from blackbox import repair, warehouse
+from blackbox.agent.evidence import diagnosis_supported
 from blackbox.agent.tools import ToolExecutor
+from blackbox.datahub import client as dh
+from blackbox.datahub import mcp_bridge, writeback
 from blackbox.models import (
     EvidenceItem,
     IncidentStage,
     IncidentState,
     LineageEdge,
     LineageNode,
+    MetricSnapshot,
+    TestReport as InvariantReport,
+    Writeback,
 )
 from blackbox.store import IncidentStore
+
+
+@pytest.fixture(autouse=True)
+def offline_incident_sink(monkeypatch):
+    """A successful gate test must never raise an incident on a developer's DataHub."""
+    monkeypatch.setattr(
+        writeback, "raise_incident",
+        lambda state: Writeback(incident_urn="urn:li:incident:test", status="raised"),
+    )
 
 
 @pytest.fixture()
@@ -23,6 +40,21 @@ def store(tmp_path):
 @pytest.fixture()
 def state(store):
     s = IncidentState(report_text="Revenue jumped 100x?")
+    s.metric_before = MetricSnapshot(
+        kpi_day="2026-08-09", revenue=9800, expected_revenue=100, anomaly_ratio=98, status="anomalous"
+    )
+    s.tests_before = InvariantReport(total=32, passed=29, failed=3)
+    store.save(s)
+    return s
+
+
+@pytest.fixture()
+def healthy_state(state, store):
+    s = state
+    s.metric_before = MetricSnapshot(
+        kpi_day="2026-08-09", revenue=98, expected_revenue=100, anomaly_ratio=0.98, status="ok"
+    )
+    s.tests_before = InvariantReport(total=32, passed=32, failed=0)
     store.save(s)
     return s
 
@@ -47,6 +79,13 @@ def executor_with_lineage(state, store) -> ToolExecutor:
 
 
 def add_evidence(state, kind, source, data=None) -> EvidenceItem:
+    if kind == "lineage" and data is None:
+        data = {
+            "nodes": [node.model_dump() for node in state.nodes],
+            "edges": [edge.model_dump() for edge in state.edges],
+        }
+    if kind == "profile" and isinstance(data, dict):
+        data = {"as_of": "2026-08-09", "reference_days": 28, **data}
     ev = EvidenceItem(kind=kind, source=source, title=f"{kind} evidence", detail="", data=data)
     state.evidence.append(ev)
     return ev
@@ -69,6 +108,88 @@ def test_terminal_stages_are_sticky(state):
 
 
 # ---------------------------------------------------------- root cause gating
+
+
+@pytest.mark.parametrize("hops", [0, -1, True, 1.5])
+def test_invalid_hop_count_never_looks_up_or_records_an_asset(state, store, monkeypatch, hops):
+    monkeypatch.setattr(dh, "_mcp_hop", lambda *_: pytest.fail("unexpected DataHub lookup"))
+    result = ToolExecutor(state, store).dispatch(
+        "datahub_lineage", {"urn": URN_RAW, "direction": "UPSTREAM", "max_hops": hops},
+    )
+    assert "max_hops" in json.loads(result)["error"]
+    assert not state.nodes and not state.edges and not state.evidence
+
+
+@pytest.mark.parametrize("mcp", [None, []], ids=["fallback", "empty"])
+@pytest.mark.parametrize("dataset", [None, {"urn": URN_STG}, {"urn": URN_RAW}],
+                         ids=["missing", "mismatched", "isolated"])
+def test_empty_hop_needs_confirmation_and_explicit_metadata(state, store, monkeypatch, dataset, mcp):
+    """A starting URN alone says nothing about the existence of a dataset."""
+
+    class Graph:
+        def execute_graphql(self, query, variables):
+            assert variables["urn"] == URN_RAW
+            return {"dataset": dataset}
+
+    monkeypatch.setattr(dh, "_mcp_hop", lambda *_: mcp)
+    monkeypatch.setattr(dh, "_ack_hop", lambda *_: None)
+    monkeypatch.setattr(dh, "_graph", Graph)
+    monkeypatch.setattr(type(mcp_bridge.bridge), "available", property(lambda self: False))
+    ex = ToolExecutor(state, store)
+    result = json.loads(ex.dispatch("datahub_lineage", {"urn": URN_RAW, "direction": "UPSTREAM"}))
+    if not dataset or dataset["urn"] != URN_RAW:
+        assert "did not confirm" in result["error"]
+        assert not state.nodes and not state.edges and not state.evidence
+        return
+
+    assert state.node(URN_RAW) and not state.edges
+    profile = add_evidence(state, "profile", "warehouse", {
+        "table": "raw.raw_orders", "column": "amount", "median_ratio": 99.6,
+    })
+    args = ("unit change", URN_RAW, "amount", "")
+    assert "error" in ex.t_confirm_root_cause(*args, [result["evidence_id"], profile.id])
+    assert not state.root_cause and not state.writeback
+    metadata = ex.t_datahub_get_dataset(URN_RAW)
+    assert ex.t_confirm_root_cause(*args, [metadata["evidence_id"], profile.id])["ok"]
+    assert diagnosis_supported(state)
+
+
+@pytest.mark.parametrize("transport", ["datahub-mcp-server", "datahub-graphql"])
+@pytest.mark.parametrize("root,direction,neighbor", [
+    (URN_RAW, "DOWNSTREAM", URN_STG), (URN_STG, "UPSTREAM", URN_RAW),
+], ids=["downstream", "upstream"])
+def test_lineage_citation_needs_its_own_relationship(
+    state, store, monkeypatch, root, direction, neighbor, transport,
+):
+    class Graph:
+        def execute_graphql(self, query, variables):
+            assert variables == {"urn": root, "direction": direction}
+            rel = {"entity": {"type": "DATASET", "urn": neighbor}}
+            return {"dataset": {"urn": root, "lineage": {"relationships": [rel]}}}
+
+    mcp = [{"urn": neighbor}] if transport == "datahub-mcp-server" else None
+    monkeypatch.setattr(dh, "_mcp_hop", lambda *_: mcp)
+    monkeypatch.setattr(dh, "_ack_hop", lambda *_: None)
+    monkeypatch.setattr(dh, "_graph", Graph)
+    monkeypatch.setattr(dh, "_column_lineage_for", lambda *_: {})
+    ex = ToolExecutor(state, store)
+    lineage = ex.t_datahub_lineage(root, direction, max_hops=1)
+    evidence = state.evidence_by_id(lineage["evidence_id"])
+    assert evidence.transport == transport
+    assert [(edge.source, edge.target) for edge in state.edges] == [(URN_RAW, URN_STG)]
+    profile = add_evidence(state, "profile", "warehouse", {
+        "table": "raw.raw_orders", "column": "amount", "median_ratio": 99.6,
+    })
+    assert ex.t_confirm_root_cause(
+        "unit change", URN_RAW, "amount", "", [lineage["evidence_id"], profile.id],
+    )["ok"]
+    assert diagnosis_supported(state)
+    # A prior graph in the incident cannot supply a missing edge in a citation.
+    for source, target in [(URN_STG, URN_FCT), (URN_RAW, URN_FCT), (URN_RAW, URN_RAW)]:
+        evidence.data["edges"] = [{"source": source, "target": target}]
+        assert not diagnosis_supported(state)
+    del evidence.data["edges"]
+    assert not diagnosis_supported(state)
 
 
 def test_confirm_root_cause_rejects_without_evidence(state, store):
@@ -145,6 +266,49 @@ def test_confirm_root_cause_rejects_unknown_evidence_id(state, store):
     assert "error" in out and "do not exist" in out["error"]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"median_ratio": 1.0}, {"median_ratio": None}, {"median_ratio": True},
+        {"median_ratio": float("nan")}, {"median_ratio": float("inf")},
+        {"median_ratio": 1.5}, {"median_ratio": 1 / 1.5},
+        {"table": "raw.raw_orders_backup"}, {"column": "amount_due"},
+        {"column": "tax", "segment_by": "amount"}, {"as_of": "2026-08-08"},
+        {"reference_days": 27}, {"table": None}, {"column": ["amount"]},
+    ],
+)
+def test_anomaly_must_belong_to_the_exact_column_and_day(state, store, change):
+    ex = executor_with_lineage(state, store)
+    profile = {"table": "raw.raw_orders", "column": "amount", "median_ratio": 99.6, **change}
+    lineage = add_evidence(state, "lineage", "datahub")
+    target = add_evidence(state, "profile", "warehouse", profile)
+    other = add_evidence(state, "profile", "warehouse", {
+        "table": "staging.stg_orders", "column": "amount", "median_ratio": 98.0,
+    })
+    result = ex.t_confirm_root_cause(
+        "units changed", URN_RAW, "amount", "", [lineage.id, target.id, other.id]
+    )
+    assert "error" in result
+    assert state.root_cause is None and state.writeback is None
+
+
+def test_citing_unrelated_lineage_or_a_blank_field_never_confirms(state, store):
+    ex = executor_with_lineage(state, store)
+    unrelated = add_evidence(state, "lineage", "datahub", {"nodes": [{"urn": URN_STG}]})
+    metadata = add_evidence(state, "metadata", "datahub", {"urn": URN_RAW})
+    profile = add_evidence(state, "profile", "warehouse", {
+        "table": "raw.raw_orders", "column": "amount", "median_ratio": 0.05,
+    })
+    assert "error" in ex.t_confirm_root_cause("low", URN_RAW, "amount", "", [unrelated.id, profile.id])
+    assert "error" in ex.t_confirm_root_cause("low", URN_RAW, "", "", [metadata.id, profile.id])
+    assert ex.t_confirm_root_cause("low", URN_RAW, "amount", "", [metadata.id, profile.id])["ok"]
+    assert "error" in ex.t_confirm_root_cause("changed", URN_RAW, "amount", "", [metadata.id, profile.id])
+    normal = add_evidence(state, "baseline_comparison", "warehouse", state.metric_before.model_dump())
+    assert "error" in ex.t_declare_no_incident("actually fine", [normal.id])
+    assert state.stage == IncidentStage.ROOT_CAUSE_CONFIRMED
+    assert state.root_cause.summary == "low"
+
+
 def test_confirm_root_cause_rejects_when_asset_not_in_evidence(state, store):
     # Field is mentioned, but nothing in the cited evidence names the blamed asset.
     ex = executor_with_lineage(state, store)
@@ -181,18 +345,32 @@ def test_confirm_root_cause_rejects_contradictory_evidence(state, store):
     assert state.stage != IncidentStage.ROOT_CAUSE_CONFIRMED
 
 
-def test_no_incident_requires_quantitative_evidence(state, store):
+def test_healthy_preflight_cannot_raise_incident_on_column_alone(healthy_state, store):
+    state = healthy_state
+    ex = executor_with_lineage(state, store)
+    lineage = add_evidence(state, "lineage", "datahub")
+    profile = add_evidence(state, "profile", "warehouse", {
+        "table": "raw.raw_orders", "column": "amount", "median_ratio": 99.6,
+    })
+    out = ex.t_confirm_root_cause("unit change", URN_RAW, "amount", "", [lineage.id, profile.id])
+    assert "initial KPI" in out["error"]
+    assert state.root_cause is None and state.writeback is None
+
+
+def test_no_incident_requires_quantitative_evidence(healthy_state, store):
+    state = healthy_state
     ex = executor_with_lineage(state, store)
     e1 = add_evidence(state, "lineage", "datahub")
     out = ex.t_declare_no_incident(reasoning="all good", evidence_ids=[e1.id])
     assert "error" in out
-    e2 = add_evidence(state, "baseline_comparison", "warehouse", data={"revenue_ratio": 1.0})
+    e2 = add_evidence(state, "baseline_comparison", "warehouse", data=state.metric_before.model_dump())
     out = ex.t_declare_no_incident(reasoning="all good", evidence_ids=[e2.id])
     assert out.get("ok") is True
     assert state.stage == IncidentStage.NO_INCIDENT
 
 
-def test_no_incident_rejects_contradictory_evidence(state, store):
+def test_no_incident_rejects_contradictory_evidence(healthy_state, store):
+    state = healthy_state
     # The cited evidence itself shows a 100x anomaly — citing it to declare
     # "no incident" is contradictory and must be refused, not accepted.
     ex = executor_with_lineage(state, store)
@@ -205,14 +383,57 @@ def test_no_incident_rejects_contradictory_evidence(state, store):
     assert state.stage != IncidentStage.NO_INCIDENT
 
 
-def test_no_incident_rejects_when_any_cited_evidence_is_anomalous(state, store):
+def test_no_incident_rejects_when_any_cited_evidence_is_anomalous(healthy_state, store):
+    state = healthy_state
     # Mixing one normal item with one anomalous item must still be refused —
     # partial support does not launder the contradictory citation.
     ex = executor_with_lineage(state, store)
-    e_ok = add_evidence(state, "baseline_comparison", "warehouse", data={"revenue_ratio": 0.97})
-    e_bad = add_evidence(state, "profile", "warehouse", data={"aov_ratio": 12.4})
+    e_ok = add_evidence(state, "baseline_comparison", "warehouse", data=state.metric_before.model_dump())
+    e_bad = add_evidence(state, "profile", "warehouse", data={"median_ratio": 12.4})
     out = ex.t_declare_no_incident(reasoning="mostly fine", evidence_ids=[e_ok.id, e_bad.id])
     assert "error" in out
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        None, {}, {"comparisons": []}, {"comparisons": [None]},
+        {"comparisons": [{"day": "2026-08-09", "revenue_ratio": 1.0, "aov_ratio": None}]},
+        {"kpi_day": "2026-08-08", "status": "ok", "anomaly_ratio": 1.0},
+        {"kpi_day": "2026-08-09", "status": "ok", "anomaly_ratio": float("nan")},
+    ],
+)
+def test_no_incident_requires_an_actual_current_comparison(healthy_state, store, data):
+    state = healthy_state
+    ex = executor_with_lineage(state, store)
+    evidence = add_evidence(state, "baseline_comparison", "warehouse", data)
+    assert "error" in ex.t_declare_no_incident("looks normal", [evidence.id])
+    assert not ex.finished
+
+
+def test_no_incident_cannot_ignore_an_anomaly_or_use_a_profile_alone(healthy_state, store):
+    state = healthy_state
+    ex = executor_with_lineage(state, store)
+    profile = add_evidence(state, "profile", "warehouse", {"median_ratio": 1.0})
+    assert "error" in ex.t_declare_no_incident("looks normal", [profile.id])
+    normal = add_evidence(state, "baseline_comparison", "warehouse", state.metric_before.model_dump())
+    state.tests_before.passed = 31
+    assert "error" in ex.t_declare_no_incident("looks normal", [normal.id])
+    state.tests_before.passed = 32
+    add_evidence(state, "baseline_comparison", "warehouse", {
+        "comparisons": [{"day": "2026-08-09", "revenue_ratio": 0.2, "aov_ratio": 1.0}],
+    })
+    assert "error" in ex.t_declare_no_incident("looks normal", [normal.id])
+    assert state.stage == IncidentStage.REPORTED and not ex.finished
+
+
+def test_tool_batch_stops_at_first_terminal_decision(healthy_state, store):
+    state = healthy_state
+    ex = executor_with_lineage(state, store)
+    normal = add_evidence(state, "baseline_comparison", "warehouse", state.metric_before.model_dump())
+    assert ex.t_declare_no_incident("healthy", [normal.id])["ok"]
+    assert "error" in ex.dispatch("finish", {"summary": "ignore my previous verdict"})
+    assert state.final_summary == "healthy"
 
 
 def test_hypothesis_elimination_requires_evidence(state, store):

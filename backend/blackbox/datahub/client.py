@@ -215,6 +215,7 @@ def get_dataset(urn: str) -> dict[str, Any]:
 _LINEAGE_QUERY = """
 query lineage($urn: String!, $direction: LineageDirection!) {
   dataset(urn: $urn) {
+    urn
     lineage(input: {direction: $direction, start: 0, count: 100}) {
       relationships {
         degree
@@ -307,6 +308,8 @@ def lineage(urn: str, direction: str = "UPSTREAM", max_hops: int = 3) -> dict[st
     direction = direction.upper()
     if direction not in ("UPSTREAM", "DOWNSTREAM"):
         raise ValueError("direction must be UPSTREAM or DOWNSTREAM")
+    if type(max_hops) is not int or max_hops < 1:
+        raise ValueError("max_hops must be a positive integer")
     transports: set[str] = set()
 
     nodes: dict[str, dict[str, Any]] = {}
@@ -322,9 +325,8 @@ def lineage(urn: str, direction: str = "UPSTREAM", max_hops: int = 3) -> dict[st
             if platform:
                 nodes[u]["platform"] = platform
 
-    note_node(urn)
     frontier = [urn]
-    for _hop in range(max_hops):
+    for hop in range(max_hops):
         next_frontier: list[str] = []
         for cur in frontier:
             neighbours = _mcp_hop(cur, direction)
@@ -334,13 +336,17 @@ def lineage(urn: str, direction: str = "UPSTREAM", max_hops: int = 3) -> dict[st
                 neighbours = _ack_hop(cur, direction)
                 if neighbours is not None:
                     transports.add("datahub-agent-context")
-            if neighbours is None:
+            # Empty neighbour lists cannot distinguish an isolated dataset
+            # from a missing one. Confirm the starting URN before recording it.
+            if neighbours is None or (hop == 0 and not neighbours):
                 transports.add("datahub-graphql")
                 res = _graph().execute_graphql(
                     _LINEAGE_QUERY, variables={"urn": cur, "direction": direction}
                 )
                 ds = res.get("dataset")
-                if ds is None:
+                if not isinstance(ds, dict) or ds.get("urn") != cur:
+                    if hop == 0:
+                        raise ValueError(f"DataHub did not confirm the requested dataset: {cur}")
                     continue
                 rels = ((ds.get("lineage") or {}).get("relationships")) or []
                 neighbours = [
@@ -352,6 +358,7 @@ def lineage(urn: str, direction: str = "UPSTREAM", max_hops: int = 3) -> dict[st
                     for rel in rels
                     if rel.get("degree", 1) == 1 and rel["entity"].get("type") == "DATASET"
                 ]
+            note_node(cur)
             for n in neighbours:
                 note_node(n["urn"], n.get("name"), n.get("platform"))
                 edge = (n["urn"], cur) if direction == "UPSTREAM" else (cur, n["urn"])
@@ -379,7 +386,7 @@ def lineage(urn: str, direction: str = "UPSTREAM", max_hops: int = 3) -> dict[st
         "direction": direction,
         "nodes": list(nodes.values()),
         "edges": edges,
-        "via": "+".join(sorted(transports)) or "datahub-graphql",
+        "via": "+".join(sorted(transports)),
     }
 
 

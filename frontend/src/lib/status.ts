@@ -134,7 +134,7 @@ export const STAGE_STYLES: Record<IncidentStage, StageStyle> = {
     accent: "border-l-red-500",
   },
   REPAIR_GENERATED: {
-    label: "Repair Generated",
+    label: "Review SQL",
     className: "text-amber-400 border-amber-400/40 bg-amber-400/10",
     dot: "bg-amber-400",
     text: "text-amber-400",
@@ -163,6 +163,13 @@ export const STAGE_STYLES: Record<IncidentStage, StageStyle> = {
   },
   NO_INCIDENT: {
     label: "No Incident",
+    className: "text-zinc-400 border-zinc-700 bg-zinc-800/50",
+    dot: "bg-zinc-400",
+    text: "text-zinc-400",
+    accent: "border-l-zinc-700",
+  },
+  DECLINED: {
+    label: "Repair declined",
     className: "text-zinc-400 border-zinc-700 bg-zinc-800/50",
     dot: "bg-zinc-400",
     text: "text-zinc-400",

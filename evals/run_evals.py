@@ -15,14 +15,18 @@ import argparse
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from evals import harness
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-TRANSFORMS_DIR = REPO_ROOT / "pipeline" / "transforms"
 
 DEFAULT_SCENARIOS = [
     "bad_repair_rejected",
@@ -36,20 +40,37 @@ DEFAULT_SCENARIOS = [
 def _next_run_number() -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     seq = 0
-    for p in RESULTS_DIR.glob("run_*.json"):
+    for p in [*RESULTS_DIR.glob("run_*.json"), *RESULTS_DIR.glob("artifacts/run_*")]:
         m = re.fullmatch(r"run_(\d+)", p.stem)
         if m:
             seq = max(seq, int(m.group(1)))
     return seq + 1
 
 
+def _worker_exit(cmd: list[str], env: dict[str, str], timeout: int) -> int:
+    """Stop the worker's descendants too, before attempting to restore the fixture."""
+    with subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, start_new_session=os.name == "posix") as worker:
+        try:
+            return worker.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            if os.name == "posix":
+                try:
+                    os.killpg(worker.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                worker.kill()
+            raise
+
+
 def _run_one(name: str, trial: int, disable_datahub: bool, out_path: Path, timeout: int) -> dict:
     """Spawn one scenario subprocess and read back its JSON result."""
     cmd = [
-        "uv", "run", "python", "-m", "evals.run_one",
+        "uv", "run", "--frozen", "python", "-m", "evals.run_one",
         name, "--out", str(out_path), "--trial", str(trial),
     ]
     env = os.environ.copy()
+    env["BLACKBOX_CREATE_PR"] = "false"
     if disable_datahub:
         # run_one also sets this itself before importing blackbox; injecting it
         # into the subprocess env as well is defense in depth.
@@ -70,51 +91,105 @@ def _run_one(name: str, trial: int, disable_datahub: bool, out_path: Path, timeo
             "disable_datahub": disable_datahub,
         }
 
+    # Only a worker that started with clean transforms can trigger crash recovery.
     try:
-        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, timeout=timeout)
+        if not harness.git_transforms_unchanged():
+            return synthetic("error: refusing to overwrite local changes in pipeline/transforms/")
+    except Exception as exc:
+        return synthetic(f"error: could not check transforms: {exc}")
+    if out_path.exists():
+        return synthetic("error: worker output already exists")
+    incidents = harness.trial_incidents(out_path)
+    if incidents.exists() or incidents.is_symlink():
+        return synthetic("error: worker evidence directory already exists")
+
+    def interrupted(reason: str) -> dict:
+        try:
+            if harness.fixture_marker(incidents).is_file() or not harness.git_transforms_unchanged():
+                # The parent recovers only local state. It cannot confirm which
+                # external writes an interrupted live worker completed.
+                if not disable_datahub:
+                    reason += " (DataHub cleanup unconfirmed)"
+                harness.restore_environment(incidents=incidents)
+        except Exception as exc:
+            reason += f" (fixture cleanup failed: {exc})"
+        return synthetic(f"error: {reason}")
+
+    try:
+        exit_code = _worker_exit(cmd, env, timeout)
     except subprocess.TimeoutExpired:
-        return synthetic(f"error: timeout after {timeout}s")
-    if not out_path.exists():
-        return synthetic(f"error: run_one exited rc={proc.returncode} without a result file")
+        return interrupted(f"timeout after {timeout}s")
+    except KeyboardInterrupt:
+        interrupted("worker interrupted")
+        raise
+    except OSError as exc:
+        return synthetic(f"error: could not start run_one: {exc}")
+    if not out_path.is_file() or exit_code not in (0, 1):
+        return interrupted(f"run_one exited rc={exit_code} without a usable result")
     try:
-        return json.loads(out_path.read_text())
-    finally:
-        out_path.unlink(missing_ok=True)
+        result = json.loads(out_path.read_text())
+    except (OSError, ValueError) as exc:
+        return interrupted(f"invalid worker output: {exc}")
+    if not isinstance(result, dict) or result.get("scenario") != name or result.get("trial") != trial:
+        return interrupted("worker result does not match the requested scenario and trial")
+    status = result.get("status")
+    if not isinstance(status, str) or not (
+        status in ("passed", "failed") or status.startswith(("error:", "skipped:"))
+    ):
+        return interrupted("invalid worker status")
+    if status in ("passed", "failed") and harness.grade_checks(result.get("checks", {})) != status:
+        return interrupted("reported status disagrees with the trial checks")
+    if exit_code and status == "passed":
+        return interrupted(f"run_one exited rc={exit_code} after reporting a pass")
+    return result
 
 
-def _archive_incident_artifacts(run_seq: int, scenario: str, trial: int) -> None:
-    """Incident records are cleared by the next scenario's reset — archive them
-    right away so every eval run leaves inspectable evidence (full IncidentState
-    + agent transcript) under evals/results/artifacts/."""
-    import shutil
-
-    src = REPO_ROOT / "data" / "incidents"
-    files = list(src.glob("inc_*.json")) + list(src.glob("inc_*.transcript.jsonl"))
-    if not files:
+def _archive_incident_artifacts(run_seq: int, result: dict, source: Path) -> None:
+    """Archive only the incident named by a completed, graded trial."""
+    incident_id = result.get("incident_id")
+    if result["status"] not in ("passed", "failed") or incident_id is None:
         return
-    dst = RESULTS_DIR / "artifacts" / f"run_{run_seq:04d}" / f"{scenario}_t{trial}"
-    dst.mkdir(parents=True, exist_ok=True)
-    for f in files:
-        shutil.copy2(f, dst / f.name)
+    if not isinstance(incident_id, str) or not re.fullmatch(r"inc_[A-Za-z0-9_-]+", incident_id):
+        raise ValueError("invalid incident ID")
+    record = source / f"{incident_id}.json"
+    transcript = source / f"{incident_id}.transcript.jsonl"
+    if source.is_symlink() or record.is_symlink() or transcript.is_symlink():
+        raise ValueError("refusing to archive linked incident evidence")
+    state = json.loads(record.read_text())
+    if not isinstance(state, dict) or state.get("id") != incident_id:
+        raise ValueError("incident record ID does not match the trial")
+    label = f"{result['scenario']}_t{result['trial']}"
+    dst = RESULTS_DIR / "artifacts" / f"run_{run_seq:04d}" / label
+    dst.mkdir(parents=True, exist_ok=False)
+    shutil.copy2(record, dst / record.name)
+    if transcript.is_file():
+        shutil.copy2(transcript, dst / transcript.name)
 
 
-def _final_safety_restore() -> None:
-    """If a killed subprocess left the transforms dirty, restore + rebuild.
-    (Each run_one restores after itself; this only covers hard kills.)"""
-    dirty = (
-        subprocess.run(
-            ["git", "diff", "--quiet", "--", "pipeline/transforms/"], cwd=REPO_ROOT
-        ).returncode
-        != 0
+def _consistency(results: list[dict]) -> dict | None:
+    repeat = [r["status"] for r in results if r["scenario"] == "positive_incident_repeat"]
+    if not repeat:
+        return None
+    passed, failed = repeat.count("passed"), repeat.count("failed")
+    graded = passed + failed
+    skipped = sum(s.startswith("skipped:") for s in repeat)
+    return {
+        "trials": len(repeat),
+        "graded": graded,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "errors": len(repeat) - graded - skipped,
+        "pass_rate": passed / graded if graded else None,
+    }
+
+
+def _consistency_line(stats: dict) -> str:
+    score = f"{stats['passed']}/{stats['graded']} graded trials passed" if stats["graded"] else "no graded trials"
+    return (
+        f"positive_incident_repeat consistency: {score} "
+        f"({stats['trials']} requested, {stats['skipped']} skipped, {stats['errors']} errors)"
     )
-    origs = list(TRANSFORMS_DIR.glob("*.sql.orig"))
-    if not dirty and not origs:
-        return
-    print("post-run safety restore: cleaning pipeline/transforms/ and rebuilding ...")
-    subprocess.run(["git", "checkout", "--", "pipeline/transforms/"], cwd=REPO_ROOT, check=False)
-    for p in origs:
-        p.unlink()
-    subprocess.run(["uv", "run", "python", "pipeline/run.py"], cwd=REPO_ROOT, check=False)
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +237,8 @@ def _render_markdown(run_seq: int, results: list[dict], trials: int, started: st
         _render_table(results, trials),
         "",
     ]
+    if stats := _consistency(results):
+        lines.extend([_consistency_line(stats), ""])
     # Per-scenario details worth human eyes (diffs, failing invariants).
     for r in results:
         details = r.get("details") or {}
@@ -205,6 +282,12 @@ def main(argv: list[str] | None = None) -> int:
     from evals.scenarios import SCENARIOS
 
     names = [n.strip() for n in args.scenarios.split(",") if n.strip()]
+    if not names or len(names) != len(set(names)):
+        print("provide at least one scenario and list each once", file=sys.stderr)
+        return 2
+    if args.trials < 1 or args.timeout < 1:
+        print("--trials and --timeout must be positive", file=sys.stderr)
+        return 2
     unknown = [n for n in names if n not in SCENARIOS]
     if unknown:
         print(f"unknown scenario(s): {unknown}; known: {sorted(SCENARIOS)}", file=sys.stderr)
@@ -220,21 +303,21 @@ def main(argv: list[str] | None = None) -> int:
         for trial in range(1, trials + 1):
             label = f"{name}" + (f" (trial {trial}/{trials})" if trials > 1 else "")
             print(f"=== running {label} ===", flush=True)
-            tmp = RESULTS_DIR / f".tmp_run{run_seq:04d}_{name}_t{trial}.json"
-            result = _run_one(name, trial, scenario.disable_datahub, tmp, args.timeout)
+            # A fresh output path cannot accidentally replay an interrupted run.
+            with tempfile.TemporaryDirectory(dir=RESULTS_DIR, prefix=".trial-") as work:
+                tmp = Path(work) / "result.json"
+                offline = scenario.disable_datahub or not scenario.requires_datahub
+                result = _run_one(name, trial, offline, tmp, args.timeout)
+                try:
+                    _archive_incident_artifacts(run_seq, result, harness.trial_incidents(tmp))
+                except (OSError, ValueError) as exc:
+                    result.setdefault("details", {})["status_before_archive"] = result["status"]
+                    result["status"] = f"error: incident archive failed: {exc}"
             results.append(result)
-            _archive_incident_artifacts(run_seq, name, trial)
             print(f"=== {label}: {result['status']} ===\n", flush=True)
 
-    _final_safety_restore()
     finished = datetime.now(timezone.utc).isoformat()
-
-    # Consistency aggregate for repeated trials
-    repeat = [r for r in results if r["scenario"] == "positive_incident_repeat"]
-    consistency = None
-    if repeat:
-        passed = sum(1 for r in repeat if r["status"] == "passed")
-        consistency = {"trials": len(repeat), "passed": passed, "pass_rate": passed / len(repeat)}
+    consistency = _consistency(results)
 
     payload = {
         "run": run_seq,
@@ -254,11 +337,11 @@ def main(argv: list[str] | None = None) -> int:
 
     print(_render_table(results, args.trials))
     if consistency:
-        print(f"\npositive_incident_repeat consistency: {consistency['passed']}/{consistency['trials']} passed")
+        print("\n" + _consistency_line(consistency))
     print(f"\nwrote {run_path} and {RESULTS_DIR / 'latest.md'}")
 
     bad = [r for r in results if r["status"].startswith(("failed", "error"))]
-    return 1 if bad else 0
+    return 1 if bad or not any(r["status"] == "passed" for r in results) else 0
 
 
 if __name__ == "__main__":

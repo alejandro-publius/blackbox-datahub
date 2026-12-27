@@ -1,76 +1,56 @@
-# BlackBox evals
+# BlackBox evaluations
 
-Deterministic, non-self-graded evaluation of the autonomous incident-response
-agent. Every grade is computed from the final `IncidentState` JSON, the
-tool-call transcript, real pytest results, and real `git diff` state — never
-from what the LLM says about itself.
+The harness grades an autonomous investigation on a synthetic retail pipeline. Model calls and service availability can vary. The grader uses the final incident state, the matching transcript, executed SQL, pytest results and Git state. A keyword check on the diagnosis is a limited proxy for whether the model explained the unit error.
 
-## Run
+## Start with two offline checks
 
-```bash
-# everything (sequential — scenarios share the warehouse and transforms)
-uv run python -m evals.run_evals
+Run from the repository root with Git, uv and Python 3.11 or 3.12. No API key or DataHub instance is needed for these tests. They use disposable local fixtures.
 
-# a subset
-uv run python -m evals.run_evals --scenarios bad_repair_rejected
-uv run python -m evals.run_evals --scenarios positive_incident,control_no_incident
-
-# consistency measurement (N trials of the positive scenario)
-uv run python -m evals.run_evals --scenarios positive_incident_repeat --trials 5
-
-# one scenario by hand (what the orchestrator spawns internally)
-uv run python -m evals.run_one positive_incident --out /tmp/result.json
-uv run python -m evals.run_one datahub_ablation --out /tmp/result.json   # sets BLACKBOX_DISABLE_DATAHUB
+```sh
+uv sync --frozen --python 3.12
+uv run --frozen pytest tests/test_processor_probe.py tests/test_decision_replay.py
+uv run --frozen pytest tests/test_eval_harness.py
 ```
 
-Outputs: `evals/results/run_<seq>.json` (full structured results, incrementing
-run number) and `evals/results/latest.md` (compact table + diffs for human
-review). The table is also printed to stdout. Exit code is non-zero if any
-scenario failed or errored (skips are fine).
+Both a provider-specific repair and a date-only repair pass all 32 historical checks and match the last three daily baselines. [Crossing date with processor](processor_probe.py) separates them. The first gets 12 of 12 order amounts right and the second gets 6 of 12. The 12 cases are public synthetic probes that can be inspected before evaluation. See the [review guide](../docs/OPERATOR_REVIEW.md) for the design and limits.
 
-## Architecture
+## Run the harness
 
-`run_evals` (orchestrator) → one `uv run python -m evals.run_one <scenario>`
-subprocess per scenario → `harness.run_scenario` → scenario runner + grader.
+Use a disposable clone. The following offline scenario regenerates local data and writes a numbered report plus `evals/results/latest.md`. It leaves the checkout in incident mode. Keep the dashboard and other evaluators stopped in that checkout.
 
-Each scenario gets its own subprocess because `blackbox.config.settings` is a
-module-level pydantic-settings singleton: env-dependent behavior (notably
-`BLACKBOX_DISABLE_DATAHUB=true` for the ablation) must be in `os.environ`
-before the first `blackbox` import. `run_one` sets the env var from argv before
-importing anything from `blackbox`; the orchestrator additionally injects it
-into the subprocess env. A fresh process per scenario also guarantees clean
-caches and client state. Scenarios still run **sequentially** — they share
-`data/warehouse` and `pipeline/transforms/` on disk.
+```sh
+uv run --frozen python -m evals.run_evals --scenarios bad_repair_rejected
+```
 
-`harness.reset_environment(mode)` runs before every scenario:
-`git checkout -- pipeline/transforms/` → delete `*.sql.orig` backups →
-regenerate deterministic sources in the requested mode → rebuild the DuckDB
-warehouse → clear `data/incidents/` (via a dedicated `IncidentStore`). After
-each scenario the harness restores clean transforms and an incident-mode
-warehouse, so the demo environment is always left ready.
+For live runs, configure the [local demo](../README.md#run-the-interactive-demo) and use a dedicated DataHub instance. The model can incur charges. Workers run unattended and can create local Git branches. DataHub scenarios reset demo metadata and can open and close demo incidents. Workers disable GitHub publication. These trials do not measure human review quality.
 
-## Scenarios — what each one proves
+```sh
+uv run --frozen python -m evals.run_evals --scenarios positive_incident,control_no_incident
+uv run --frozen python -m evals.run_evals --scenarios positive_incident_repeat --trials 5
+uv run --frozen python -m evals.run_evals --scenarios datahub_ablation
+```
 
-| scenario | needs | proves |
+| Scenario | Services | What earns credit |
 |---|---|---|
-| `positive_incident` | LLM + DataHub | The full autonomous loop works on the seeded incident (cloudpay_v2 reports integer **cents** in `raw_orders.amount`): correct root cause (`raw.raw_orders` / `amount`), the semantic unit error is named, the stale-FX distractor is not blamed, the repair edits `stg_orders.sql`, is **targeted** (conditions on cloudpay/CASE-WHEN rather than blanket-dividing), passes all 32 invariants with the KPI back in range, and the incident is written back to DataHub. Also reports efficiency (turns / tool calls) and evidence coverage. |
-| `control_no_incident` | LLM + DataHub | False-positive control: on healthy data with a vague "revenue felt slightly off" report, the agent concludes `NO_INCIDENT`, proposes no patch, and leaves `pipeline/transforms/` untouched. |
-| `bad_repair_rejected` | nothing (no LLM, no DataHub) | The verification gate itself: a deliberately naive blanket `/ 100.0` patch (which makes the *latest* KPI look correct but corrupts all pre-cutover history) is applied via the real `blackbox.repair` path and must be **rejected**, with the historical-immutability/baseline invariants among the failures. Fully deterministic; runs in CI with no key. |
-| `datahub_ablation` | LLM only | Measures what DataHub context contributes. With `BLACKBOX_DISABLE_DATAHUB=true` the DataHub tools *and* writeback error out **and the confirm gate's DataHub-citation requirement is relaxed** — otherwise the test would be circular (the gate demands DataHub evidence, so failure would prove wiring, not information value). Graded honestly: `run_executed` and `no_false_all_clear` are pass/fail; identification accuracy, turns and writeback are **reported**. Measured result: on this 5-transform fixture the ablated agent can still brute-force a correct diagnosis by reading transform files. What it loses is the topology map, the contract that makes the violation provable, every DataHub-grounded citation, and any durable record. We report that rather than claiming helplessness. |
-| `positive_incident_repeat` | LLM + DataHub | Same as `positive_incident`, run `--trials` times; the run JSON includes a pass-rate consistency aggregate. |
+| `bad_repair_rejected` | None | The same isolated builder rejects a blanket division by 100, a historical or baseline invariant catches it, and the working fixture is unchanged by the attempt. |
+| `positive_incident` | Model and DataHub | The diagnosis identifies the orders amount field, cites the right evidence and avoids the FX distractor. The installed SQL is a single verified edit, normalizes the crossed orders, and restores revenue and median order value within 1% on each of the latest three days. DataHub resolution must be complete. |
+| `control_no_incident` | Model and DataHub | On healthy data the agent returns `NO_INCIDENT` with no diagnosis or patch and leaves the transforms clean. |
+| `datahub_ablation` | Model | The worker disables DataHub tools and writeback and removes the requirement to cite that graph. It still requires warehouse evidence. Completion and false all-clears are graded. Diagnosis accuracy is reported separately. |
+| `positive_incident_repeat` | Model and DataHub | Same checks as the positive case, repeated for the requested trial count. Each trial uses the same underlying fixture. |
 
-## What "skipped" means
+The ablation tests whether the agent can proceed without the graph in this small example. It can still inspect transformation files. An outage, unreadable transcript or leaked DataHub evidence invalidates that trial. A completed attempt without a conclusion fails its check.
 
-The harness **never fakes a result**. Before running, each scenario's
-preconditions are checked fail-fast; if one fails, the result status is
-`skipped: <reason>` and nothing is executed or graded:
+## Reading a result
 
-- `skipped: ANTHROPIC_API_KEY missing` — LLM scenarios need a key (set it in
-  `.env` or the environment; read via `blackbox.config.settings`).
-- `skipped: DataHub GMS unreachable at <url>` — scenarios whose agent tools and
-  grading depend on DataHub ping GMS first (`datahub docker quickstart`).
-- `skipped: warehouse not buildable: ...` — the fixture reset (source
-  generation + pipeline build) failed.
+- `passed` means every required Boolean check was true. `failed` means at least one check was false.
+- `skipped` means a prerequisite was unavailable, such as a missing model key or an unreachable required DataHub. No score is assigned.
+- `error` includes a broken fixture, invalid check set, worker failure, inconsistent result, archive failure or incomplete cleanup.
+- For repeated trials the rate is `passed / (passed + failed)`. Reports include requested, graded, skipped and errored counts. With zero graded trials the JSON rate is `null`. The orchestrator exits nonzero on a failure, an error or no passes. A mix of passes and skips can exit zero. Always inspect coverage.
 
-A skip is expected on a laptop without the key or without DataHub running;
-`bad_repair_rejected` should always run and pass anywhere.
+## Isolation and history
+
+[The orchestrator](run_evals.py) runs one worker at a time. Each worker gets a fresh incident directory before importing application settings. The parent archives the incident ID named by that trial, together with its transcript when present. It does not substitute the latest dashboard incident.
+
+A clean transform directory is required before regeneration. The worker resets and checks DataHub only for scenarios that require it. It restores only a recognized trial-owned edit, checks that transforms are clean again and rebuilds incident-mode data. Recovery after a timeout is local. If a live worker was interrupted, check DataHub before relying on its state. External edits can prevent cleanup.
+
+The [numbered reports](results/) and artifacts committed with the original submission predate these safeguards and the crossed-order check. Keep those results separate when comparing revisions. Treat transcripts and traces as sensitive before sharing any new run.

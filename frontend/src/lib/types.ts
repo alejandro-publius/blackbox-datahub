@@ -16,6 +16,7 @@ export type IncidentStage =
   | "VERIFIED"
   | "WRITEBACK_COMPLETE"
   | "NO_INCIDENT"
+  | "DECLINED"
   | "FAILED";
 
 export type NodeStatus =
@@ -85,6 +86,10 @@ export interface ProposedPatch {
   diff: string;
   reasoning: string;
   status: "proposed" | "applied" | "testing" | "verified" | "rejected";
+  new_content?: string | null;
+  before_sha256?: string | null;
+  after_sha256?: string | null;
+  base_commit?: string | null;
 }
 
 export interface TestReport {
@@ -92,6 +97,16 @@ export interface TestReport {
   passed: number;
   failed: number;
   failures: { name: string; message: string }[];
+}
+
+export interface RepairReview {
+  fingerprint: string;
+  expires_at: string;
+  publish_pr: boolean;
+  publish_target?: string | null;
+  datahub_target?: string | null;
+  decision: "pending" | "approved" | "declined";
+  decided_at?: string | null;
 }
 
 export interface GitArtifact {
@@ -111,6 +126,9 @@ export interface IncidentState {
   edges: LineageEdge[];
   hypotheses: Hypothesis[];
   evidence: EvidenceItem[];
+  input_revision?: string | null;
+  operator?: string | null;
+  review?: RepairReview | null;
   patch?: ProposedPatch;
   tests_before?: TestReport;
   tests_after?: TestReport;
@@ -140,6 +158,7 @@ export interface HealthStatus {
 export const TERMINAL_STAGES: IncidentStage[] = [
   "WRITEBACK_COMPLETE",
   "NO_INCIDENT",
+  "DECLINED",
   "FAILED",
 ];
 

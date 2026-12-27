@@ -11,32 +11,51 @@ IncidentState only — every number in it is a number some tool actually produce
 from __future__ import annotations
 
 import difflib
+import hashlib
+import json
+import re
 import subprocess
 import tempfile
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from .config import REPO_ROOT, settings
-from .models import GitArtifact, IncidentState, MetricSnapshot, ProposedPatch, TestReport
+from .models import GitArtifact, IncidentStage, IncidentState, MetricSnapshot, ProposedPatch, TestReport
 from . import warehouse
+from .verification import repair_passed
 
 
 def _resolve_transform(file_rel: str) -> Path:
-    import os
-
-    path = (REPO_ROOT / file_rel).resolve()
-    transforms = settings.transforms_dir.resolve()
-    if not str(path).startswith(str(transforms) + os.sep) or path.suffix != ".sql":
+    path = REPO_ROOT / file_rel
+    if (
+        not re.fullmatch(r"pipeline/transforms/[A-Za-z0-9_]+\.sql", file_rel)
+        or path.parent != settings.transforms_dir or path.resolve() != path
+    ):
         raise ValueError(f"repairs may only modify pipeline transforms, got {file_rel!r}")
-    if not path.exists():
+    if not path.is_file():
         raise FileNotFoundError(file_rel)
     return path
 
 
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def git_head() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+
+
 def propose_patch(file_rel: str, new_content: str, reasoning: str) -> ProposedPatch:
     path = _resolve_transform(file_rel)
-    old = path.read_text()
+    original = path.read_bytes()
+    old = original.decode("utf-8")
+    new_content = new_content.replace("\r\n", "\n")
+    if len(new_content.encode()) > 64 * 1024 or any(
+        c not in "\t\n" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in new_content
+    ):
+        raise ValueError("use a reviewable SQL file under 64 KiB without hidden control characters")
     if not new_content.endswith("\n"):
         new_content += "\n"
     diff = "".join(
@@ -49,43 +68,105 @@ def propose_patch(file_rel: str, new_content: str, reasoning: str) -> ProposedPa
     )
     if not diff:
         raise ValueError("proposed content is identical to the current file")
-    return ProposedPatch(file=file_rel, diff=diff, reasoning=reasoning, status="proposed")
+    return ProposedPatch(
+        file=file_rel, diff=diff, reasoning=reasoning, new_content=new_content,
+        before_sha256=digest(original), after_sha256=digest(new_content.encode()), base_commit=git_head(),
+    )
+
+
+def check_patch(patch: ProposedPatch) -> bytes:
+    """Recompute the diff against the current file, including unchanged context."""
+    if patch.new_content is None:
+        raise ValueError("this proposal predates reviewable repairs")
+    fresh = propose_patch(patch.file, patch.new_content, patch.reasoning)
+    if fresh != patch.model_copy(update={"status": "proposed"}):
+        raise ValueError("the SQL, proposal or base revision changed since the draft")
+    return patch.new_content.encode()
+
+
+def require_installed(patch: ProposedPatch) -> None:
+    if (
+        patch.new_content is None or digest(patch.new_content.encode()) != patch.after_sha256
+        or _resolve_transform(patch.file).read_bytes() != patch.new_content.encode()
+        or git_head() != patch.base_commit
+    ):
+        raise ValueError("the current file or base revision differs from the verified repair")
 
 
 def apply_patch(patch: ProposedPatch, new_content: str) -> None:
     path = _resolve_transform(patch.file)
+    candidate = check_patch(patch)
+    if new_content != patch.new_content and new_content + "\n" != patch.new_content:
+        raise ValueError("content differs from the proposed repair")
     backup = path.with_suffix(".sql.orig")
-    if not backup.exists():
-        backup.write_text(path.read_text())
-    if not new_content.endswith("\n"):
-        new_content += "\n"
-    path.write_text(new_content)
+    original = path.read_bytes()
+    if digest(original) != patch.before_sha256:
+        raise ValueError("the source changed before installation")
+    with backup.open("xb") as output:
+        output.write(original)
+    try:
+        replace_file(path, candidate, original)
+    except Exception:
+        backup.unlink()
+        raise
     patch.status = "applied"
+
+
+def replace_file(path: Path, data: bytes, expected: bytes) -> None:
+    """Replace a complete file in one step. Refuse edits since the last read."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as draft:
+        temp = Path(draft.name)
+        draft.write(data)
+    try:
+        temp.chmod(path.stat().st_mode & 0o777)
+        if path.is_symlink() or path.read_bytes() != expected:
+            raise ValueError(f"{path.name} changed during verification")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def revert_patch(patch: ProposedPatch) -> None:
     path = _resolve_transform(patch.file)
     backup = path.with_suffix(".sql.orig")
-    if backup.exists():
-        path.write_text(backup.read_text())
-        backup.unlink()
-    else:
-        subprocess.run(["git", "checkout", "--", patch.file], cwd=REPO_ROOT, check=False)
+    require_installed(patch)
+    if backup.is_symlink() or not backup.is_file() or digest(backup.read_bytes()) != patch.before_sha256:
+        raise ValueError("missing or changed backup, leaving the transform untouched")
+    backup.replace(path)
     patch.status = "rejected"
 
 
-def cleanup_backups() -> None:
-    for p in settings.transforms_dir.glob("*.sql.orig"):
-        p.unlink()
+def restore_demo_transform(store) -> None:
+    """Only undo a recorded installation whose bytes and backup still match."""
+    status = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "pipeline/transforms"],
+        cwd=REPO_ROOT, text=True,
+    ).splitlines()
+    backups = list(settings.transforms_dir.glob("*.sql.orig"))
+    if not status and not backups:
+        return
+    for incident_id in store.list_ids():
+        state = store.get(incident_id)
+        patch = state.patch if state else None
+        if not patch or patch.status not in ("testing", "applied", "verified") or not patch.after_sha256:
+            continue
+        if backups != [REPO_ROOT / f"{patch.file}.orig"]:
+            continue
+        # A global Git ignore rule may hide the .orig backup.
+        if [s for s in status if s != f"?? {patch.file}.orig"] != [f" M {patch.file}"]:
+            continue
+        if digest(_resolve_transform(patch.file).read_bytes()) == patch.after_sha256:
+            revert_patch(patch.model_copy())
+            return
+    raise ValueError("Unrecognized transform edits or backups. Preserve or commit them before resetting")
 
 
 def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
     """Rebuild the warehouse with the patched transform, run the full invariant
     suite, and recompute the KPI. Success = all tests pass AND KPI back in range.
 
-    "All tests pass" means every collected test passed, not merely that none
-    failed: a skipped invariant checked nothing, so a suite of 32 skips must not
-    count as a verified repair."""
+    Verification checks every named invariant and the pytest completion status.
+    A missing, substituted or skipped invariant withholds approval."""
     build = warehouse.rebuild_warehouse()
     if not build["ok"]:
         report = TestReport(total=0, passed=0, failed=1, failures=[])
@@ -93,26 +174,27 @@ def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
         return report, snapshot, False
     report = warehouse.run_invariants()
     snapshot = warehouse.get_metric_snapshot()
-    metric_ok = 0.8 <= snapshot.anomaly_ratio <= 1.3
-    all_passed = report.total > 0 and report.failed == 0 and report.passed == report.total
-    return report, snapshot, all_passed and metric_ok
+    return report, snapshot, repair_passed(report, snapshot)
 
 
 def make_git_artifact(patch: ProposedPatch, incident_id: str, summary: str) -> GitArtifact:
     """Commit the verified fix on a dedicated branch via a temporary worktree so the
     main working tree (and any concurrent work) is never disturbed."""
+    if patch.status != "verified" or not patch.new_content or not patch.base_commit:
+        raise ValueError("only verified proposals with recorded content can be committed")
+    require_installed(patch)
+    candidate = patch.new_content.encode()
     branch = f"blackbox/fix-{incident_id}"
-    subprocess.run(["git", "branch", "-D", branch], cwd=REPO_ROOT, capture_output=True)
     with tempfile.TemporaryDirectory(prefix="blackbox-fix-") as wt:
         subprocess.run(
-            ["git", "worktree", "add", "-b", branch, wt, "HEAD"],
+            ["git", "worktree", "add", "--detach", wt, patch.base_commit],
             cwd=REPO_ROOT, check=True, capture_output=True,
         )
         try:
-            src = REPO_ROOT / patch.file
             dst = Path(wt) / patch.file
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(src.read_text())
+            if dst.is_symlink() or digest(dst.read_bytes()) != patch.before_sha256:
+                raise ValueError("the proposed diff does not match the Git base")
+            dst.write_bytes(candidate)
             subprocess.run(["git", "add", patch.file], cwd=wt, check=True, capture_output=True)
             msg = (
                 f"fix: {summary}\n\n"
@@ -123,6 +205,14 @@ def make_git_artifact(patch: ProposedPatch, incident_id: str, summary: str) -> G
             sha = subprocess.run(
                 ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
             ).stdout.strip()
+            committed = subprocess.check_output(["git", "show", f"{sha}:{patch.file}"], cwd=wt)
+            paths = subprocess.check_output(
+                ["git", "diff", "--name-only", patch.base_commit, sha], cwd=wt, text=True
+            ).splitlines()
+            if committed != candidate or paths != [patch.file]:
+                raise ValueError("the Git commit differs from the verified candidate")
+            require_installed(patch)
+            subprocess.run(["git", "branch", branch, sha], cwd=wt, check=True, capture_output=True)
             stat = subprocess.run(
                 ["git", "show", "--stat", "--oneline", "HEAD"],
                 cwd=wt, check=True, capture_output=True, text=True,
@@ -151,10 +241,6 @@ PR_TITLE_MAX = 72
 
 def _run(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout)
-
-
-def _stderr(proc: subprocess.CompletedProcess) -> str:
-    return " ".join(((proc.stderr or "") + " " + (proc.stdout or "")).split())[:400]
 
 
 def _num(v: Any, nd: int = 2) -> str:
@@ -256,6 +342,16 @@ def _quantitative_block(ev) -> str | None:
     return None
 
 
+def _verified_run(state: IncidentState) -> bool:
+    return bool(
+        state.stage in (IncidentStage.VERIFIED, IncidentStage.WRITEBACK_COMPLETE)
+        and state.patch and state.patch.status == "verified"
+        and state.metric_before and state.metric_after
+        and state.metric_before.kpi_day == state.metric_after.kpi_day
+        and repair_passed(state.tests_after, state.metric_after)
+    )
+
+
 def build_pr_body(state: IncidentState) -> str:
     """Render the PR description as a genuine review artifact.
 
@@ -268,17 +364,25 @@ def build_pr_body(state: IncidentState) -> str:
     parts: list[str] = []
 
     # 1 — disclosure -------------------------------------------------------
+    approval = (
+        "A local operator approved this draft for verification and GitHub publication."
+        if state.operator and state.review and state.review.decision == "approved"
+        and state.review.publish_pr and state.review.publish_target
+        else "No operator approval for GitHub publication is recorded."
+    )
+    proposal = (
+        "**BlackBox, an autonomous agent, proposed the SQL.**"
+        if state.patch else "No SQL proposal is recorded."
+    )
+    verification = (
+        "The local pipeline rebuilt the warehouse and verified the change."
+        if _verified_run(state) else "The record lacks a complete passing verification."
+    )
     parts.append(
-        "## Autonomous repair — disclosure\n\n"
-        "**BlackBox, an autonomous agent, generated _and_ verified this repair.** No human "
-        "wrote the diff below, and no human ran the verification; the agent investigated the "
-        "incident, proposed the patch, rebuilt the warehouse and re-ran the full invariant "
-        "suite before opening this PR.\n\n"
-        "**The scenario is a deterministic synthetic demo fixture** (`pipeline/`, seeded and "
-        "pinned so every run is byte-identical). The business data is fabricated on purpose; "
-        "the execution is not — every number below is real output of real tooling (DuckDB, "
-        "DataHub GraphQL, pytest, difflib, git). Review it as you would any machine-authored "
-        "change: the diff is the contract."
+        "## Repair authorship and review\n\n"
+        f"{proposal} {approval} {verification}\n\n"
+        "This is a deterministic synthetic demo fixture. Review the evidence, SQL and test results "
+        "below. Passing the named invariants cannot establish that the rule works on unseen orders."
     )
 
     # 2 — root cause -------------------------------------------------------
@@ -388,66 +492,144 @@ def build_pr_body(state: IncidentState) -> str:
 # ------------------------------------------------------------------ publish
 
 
-def _has_origin() -> bool:
-    return "origin" in _run(["git", "remote"], timeout=15).stdout.split()
+_OID = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
+_GITHUB_ORIGIN = re.compile(
+    r"(?:https://(?:[^/?#@\s\\]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _local_git(*args: str) -> str | None:
+    """Only accept a single line. Git pushes to *all* configured push URLs."""
+    result = _run(["git", *args], timeout=15)
+    lines = result.stdout.splitlines()
+    return lines[0] if result.returncode == 0 and len(lines) == 1 else None
+
+
+def publication_target() -> str | None:
+    """Resolve owner/name:base from local Git metadata only, excluding any URL credentials."""
+    if not settings.blackbox_create_pr:
+        return None
+    try:
+        origin = _GITHUB_ORIGIN.fullmatch(_local_git("remote", "get-url", "--push", "--all", "origin") or "")
+        if not origin or origin[2] in (".", "..", ".git"):
+            return None
+        ref = _local_git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        prefix = "refs/remotes/origin/"
+        if not ref or not ref.startswith(prefix):
+            return None
+        base = ref[len(prefix):]
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", base)
+            or ".." in base or base.endswith(".") or base == "HEAD"
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in base.split("/"))
+        ):
+            return None
+        head = _local_git("rev-parse", "--verify", "HEAD")
+        if not head or not _OID.fullmatch(head) or _local_git("rev-parse", "--verify", ref) != head:
+            return None
+        return f"{origin[1]}/{origin[2]}:{base}"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _gh_ready() -> bool:
     try:
-        return _run(["gh", "auth", "status"], timeout=30).returncode == 0
+        return _run(["gh", "auth", "status", "--hostname", "github.com"], timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def try_create_pr(artifact: GitArtifact, title: str, body: str) -> dict[str, Any]:
+def _confirmed_pr(
+    artifact: GitArtifact, repo: str, base: str, base_commit: str, reported_url: str,
+) -> str | None:
+    """A successful create or a matching branch name alone does not prove which PR is open."""
+    view = _run([
+        "gh", "pr", "view", artifact.branch, "--repo", f"github.com/{repo}",
+        "--json", "url,state,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid",
+    ])
+    if view.returncode != 0:
+        return None
+    pr = json.loads(view.stdout)
+    if not isinstance(pr, dict):
+        return None
+    url = pr.get("url")
+    if (
+        pr.get("state") != "OPEN" or pr.get("isCrossRepository") is not False
+        or pr.get("headRefName") != artifact.branch or pr.get("headRefOid") != artifact.commit
+        or pr.get("baseRefName") != base or pr.get("baseRefOid") != base_commit
+        or not isinstance(url, str)
+        or not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", url, re.I | re.ASCII)
+        or (reported_url and reported_url != url)
+    ):
+        return None
+    return url
+
+
+def try_create_pr(
+    artifact: GitArtifact, title: str, body: str, *,
+    approved_target: str | None = None, approved_base: str | None = None,
+) -> dict[str, Any]:
     """Push the fix branch to `origin` and open a PR via `gh`.
 
-    Returns {"status": skipped|created|failed, "url": str|None, "detail": str}.
-    Refuses outright to push anything that is not a `blackbox/fix-*` branch.
+    A successful push is recorded separately, even when PR creation or verification fails.
     """
     branch = artifact.branch
-    if not branch.startswith(FIX_BRANCH_PREFIX):
+    if not re.fullmatch(r"blackbox/fix-[a-zA-Z0-9_-]+", branch):
         return {"status": "failed", "url": None,
                 "detail": f"refusing to push {branch!r}: only {FIX_BRANCH_PREFIX}* branches may be pushed"}
-    if not _has_origin():
+    if not settings.blackbox_create_pr:
+        return {"status": "disabled", "url": None, "detail": "PR publication disabled"}
+    if not approved_target or not approved_base:
+        return {"status": "skipped", "url": None, "detail": "No approved publication target and base"}
+    remotes = _run(["git", "remote"], timeout=15)
+    if remotes.returncode != 0 or "origin" not in remotes.stdout.split():
         return {"status": "skipped", "url": None, "detail": "no `origin` remote configured"}
     if not _gh_ready():
         return {"status": "skipped", "url": None,
                 "detail": "`gh auth status` failed (GitHub CLI missing or not authenticated)"}
 
-    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
-    push = _run(["git", "push", "origin", refspec], timeout=120)
+    if not _OID.fullmatch(artifact.commit):
+        return {"status": "failed", "url": None, "detail": "missing a full verified commit id"}
+    # Verification can take time. Recheck the checkout *after* CLI preflight.
+    target = publication_target()
+    if target != approved_target:
+        return {"status": "skipped", "url": None, "detail": "GitHub origin or base unavailable or changed"}
+    repo, base = target.split(":", 1)
+    head = _local_git("rev-parse", "--verify", "HEAD")
+    if (
+        not head or not _OID.fullmatch(head) or base == branch
+        or head != approved_base
+    ):
+        return {"status": "skipped", "url": None, "detail": "repair base unavailable or changed"}
+    refspec = f"{artifact.commit}:refs/heads/{branch}"
+    push = _run(
+        ["git", "push", "origin", "--no-follow-tags", "--recurse-submodules=no", refspec], timeout=120,
+    )
     if push.returncode != 0:
-        # The only permitted retry: a force update of this one fix branch. The
-        # refspec is fully qualified and prefix-checked above, so `main` (or any
-        # other ref) can never be the target.
-        push = _run(["git", "push", "--force", "origin", refspec], timeout=120)
-    if push.returncode != 0:
-        return {"status": "failed", "url": None, "detail": f"git push failed: {_stderr(push)}"}
+        # Git and gh diagnostics can include credentials. Never copy them into incident evidence.
+        return {"status": "failed", "url": None, "detail": f"git push failed (exit {push.returncode})"}
 
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, prefix="blackbox-pr-") as f:
-        f.write(body)
-        body_file = f.name
     try:
-        pr = _run(
-            ["gh", "pr", "create", "--head", branch, "--title", title, "--body-file", body_file],
-            timeout=90,
-        )
-    finally:
-        Path(body_file).unlink(missing_ok=True)
-
-    if pr.returncode == 0:
-        url = next((ln.strip() for ln in reversed(pr.stdout.splitlines()) if ln.strip()), "")
-        return {"status": "created", "url": url or None,
-                "detail": f"pull request opened for {branch}" if url else "gh reported success but printed no url"}
-
-    # A PR may already exist for this branch (re-run of the same incident id).
-    existing = _run(["gh", "pr", "view", branch, "--json", "url", "-q", ".url"], timeout=60)
-    url = existing.stdout.strip()
-    if existing.returncode == 0 and url:
-        return {"status": "created", "url": url,
-                "detail": f"branch pushed; a pull request already existed for {branch}"}
-    return {"status": "failed", "url": None, "detail": f"gh pr create failed: {_stderr(pr)}"}
+        with tempfile.TemporaryDirectory(prefix="blackbox-pr-") as directory:
+            body_file = Path(directory) / "body.md"
+            body_file.write_text(body, encoding="utf-8")
+            pr = _run([
+                "gh", "pr", "create", "--repo", f"github.com/{repo}", "--base", base,
+                "--head", branch, "--title", title, "--body-file", str(body_file),
+            ], timeout=90)
+        # A rerun can find a PR already open. Confirm it against the same criteria.
+        reported = pr.stdout.strip().splitlines() if pr.returncode == 0 else []
+        url = _confirmed_pr(artifact, repo, base, head, reported[-1] if reported else "")
+    except Exception as exc:
+        return {"status": "failed", "pushed": True, "url": None,
+                "detail": f"Branch pushed. PR could not be confirmed ({type(exc).__name__})."}
+    if not url:
+        return {"status": "failed", "pushed": True, "url": None,
+                "detail": "Branch pushed. No matching open pull request could be confirmed."}
+    return {"status": "created", "pushed": True, "url": url,
+            "detail": f"Branch pushed. Open pull request confirmed for {branch} against {target}."}
 
 
 def publish_repair_pr(state: IncidentState, artifact: GitArtifact) -> dict[str, Any]:
@@ -459,33 +641,57 @@ def publish_repair_pr(state: IncidentState, artifact: GitArtifact) -> dict[str, 
     """
     if not settings.blackbox_create_pr:
         return {
-            "status": "disabled", "url": None, "branch": artifact.branch,
+            "status": "disabled", "url": None, "branch": artifact.branch, "pushed": False,
             "title": "PR publication disabled",
             "detail": "BLACKBOX_CREATE_PR is false — the verified fix stays on the local branch.",
         }
-    title = build_pr_title(state)
+    # A previous attempt may have recorded a PR which is now closed or has a different head.
+    artifact.pr_url = None
+    patch = state.patch
+    if not patch or not _verified_run(state):
+        return {
+            "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
+            "title": "PR publication skipped", "detail": "Only verified repairs can be published.",
+        }
+    review = state.review
+    if (
+        not state.operator or not review or review.decision != "approved"
+        or not review.publish_pr or not (review.publish_target or "").strip() or not patch.base_commit
+        or state.git_artifact != artifact or artifact.branch != f"{FIX_BRANCH_PREFIX}{state.id}"
+    ):
+        return {
+            "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
+            "title": "PR publication skipped",
+            "detail": "This verified artifact and its publication destination need operator approval.",
+        }
+    approved_target = review.publish_target
     try:
+        title = build_pr_title(state)
         body = build_pr_body(state)
     except Exception as e:  # a malformed state must not cost us the verified repair
         return {
             "status": "failed", "url": None, "branch": artifact.branch, "title": "PR body build failed",
-            "detail": f"{type(e).__name__}: {e}", "pr_title": title,
+            "detail": f"Could not render the PR ({type(e).__name__})", "pushed": False,
         }
     try:
-        res = try_create_pr(artifact, title, body)
+        res = try_create_pr(
+            artifact, title, body, approved_target=approved_target, approved_base=patch.base_commit,
+        )
     except Exception as e:  # subprocess timeout / missing binary / anything else
-        res = {"status": "failed", "url": None, "detail": f"{type(e).__name__}: {e}"}
+        res = {"status": "failed", "url": None,
+               "detail": f"Branch push not confirmed ({type(e).__name__}). Check origin before retrying."}
 
     status = res.get("status", "failed")
     url = res.get("url")
     if status == "created" and url:
         artifact.pr_url = url
     evidence_title = {
-        "created": f"Pull request opened: {url}",
+        "created": f"Open pull request confirmed: {url}",
         "skipped": "PR publication skipped",
-    }.get(status, "PR publication failed")
+    }.get(status, "Branch pushed, PR unconfirmed" if res.get("pushed") else "PR publication failed")
     return {
         "status": status, "url": url, "branch": artifact.branch, "title": evidence_title,
+        "pushed": res.get("pushed", False),
         "detail": res.get("detail", ""), "pr_title": title, "body_chars": len(body),
         "body_preview": body[:500],
     }

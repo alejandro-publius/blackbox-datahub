@@ -3,18 +3,22 @@ evidence come from here (or DataHub) — never from LLM text."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import math
+import os
 import re
 import subprocess
+import sys
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
 from .config import REPO_ROOT, settings
-from .models import DailyPoint, MetricSnapshot, TestFailure, TestReport
+from .invariants import invalid, read_invariant_report
+from .models import DailyPoint, MetricSnapshot, TestReport
 
 _READONLY_RE = re.compile(r"^\s*(select|with|describe|show|explain)\b", re.IGNORECASE)
 
@@ -91,16 +95,14 @@ def profile_column(
         ORDER BY 1 DESC, 2
     """
     with _connect() as con:
-        max_day = con.sql(f"SELECT MAX(CAST({ts_col} AS DATE)) FROM {table}").fetchone()[0]
+        change = _median_change(con, table, column, ts_col)
         rows = con.sql(q).fetchall()
     cutoff = None
-    if max_day is not None:
-        import datetime as _dt
-
-        cutoff = max_day - _dt.timedelta(days=last_days - 1)
+    if change["as_of"] is not None:
+        cutoff = dt.date.fromisoformat(change["as_of"]) - dt.timedelta(days=last_days - 1)
     out = []
     for day, seg, n, mean, median, mn, mx, null_rate in rows:
-        if cutoff is not None and day < cutoff:
+        if day is None or (cutoff is not None and day < cutoff):
             continue
         out.append(
             {
@@ -114,7 +116,43 @@ def profile_column(
                 "null_rate": null_rate,
             }
         )
-    return {"table": table, "column": column, "segment_by": segment_by, "days": out}
+    return {"table": table, "column": column, "segment_by": segment_by, **change, "days": out}
+
+
+def _median_change(con: duckdb.DuckDBPyConnection, table: str, column: str, ts_col: str) -> dict:
+    """Compare like with like on the profiled column, before any segmentation.
+
+    Use the same reference days as the executive KPI (days -35 through -8).
+    The model can change the display window or split the rows into groups,
+    but neither choice changes the reference used to authorize a diagnosis.
+    Identifiers are validated by profile_column.
+    """
+    day, current, reference, count = con.execute(f"""
+        WITH daily AS (
+            SELECT CAST({ts_col} AS DATE) AS day, MEDIAN({column}) AS value
+            FROM {table} GROUP BY 1
+        ), latest AS (SELECT MAX(day) AS last_day FROM daily)
+        SELECT MAX(last_day),
+               MAX(value) FILTER (WHERE day = last_day),
+               MEDIAN(value) FILTER (WHERE day BETWEEN last_day - 35 AND last_day - 8),
+               COUNT(value) FILTER (WHERE day BETWEEN last_day - 35 AND last_day - 8)
+        FROM daily CROSS JOIN latest
+    """).fetchone()
+    ratio = None
+    if (
+        count == 28 and current is not None and reference is not None
+        and math.isfinite(reference) and reference > 0
+    ):
+        candidate = current / reference
+        if math.isfinite(candidate):
+            ratio = candidate
+    return {
+        "as_of": str(day) if day is not None else None,
+        "daily_median": current,
+        "reference_daily_median": reference,
+        "reference_days": count,
+        "median_ratio": ratio,
+    }
 
 
 def compare_to_baseline(last_days: int = 10) -> dict[str, Any]:
@@ -146,9 +184,11 @@ def compare_to_baseline(last_days: int = 10) -> dict[str, Any]:
     return {"comparisons": comparisons, "baseline_source": str(baseline_path.relative_to(REPO_ROOT))}
 
 
-def get_metric_snapshot() -> MetricSnapshot:
-    raw = json.loads(settings.metric_snapshot_path.read_text())
-    baseline_path = settings.baselines_dir / "daily_revenue_baseline.json"
+def get_metric_snapshot(root: Path | None = None) -> MetricSnapshot:
+    metric = settings.metric_snapshot_path if root is None else root / "data/warehouse/metric_snapshot.json"
+    raw = json.loads(metric.read_text())
+    baselines = settings.baselines_dir if root is None else root / "pipeline/baselines"
+    baseline_path = baselines / "daily_revenue_baseline.json"
     baseline = {}
     if baseline_path.exists():
         baseline = {r["day"]: r["revenue_usd"] for r in json.loads(baseline_path.read_text())}
@@ -183,51 +223,37 @@ def list_transforms() -> list[str]:
     return sorted(p.name for p in settings.transforms_dir.glob("*.sql"))
 
 
-def rebuild_warehouse() -> dict[str, Any]:
-    """Re-run the pipeline (transforms currently on disk) against the source CSVs."""
-    proc = subprocess.run(
-        ["uv", "run", "python", "pipeline/run.py"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=300,
+def _run_pipeline(root: Path, args: list[str], timeout: int) -> subprocess.CompletedProcess:
+    # The build and invariants need DuckDB and pytest, never API keys, .env,
+    # provider credentials, ambient pytest addopts or third-party test plugins.
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "SYSTEMROOT", "TMPDIR") if key in os.environ}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return subprocess.run(
+        [sys.executable, "-I", "-B", *args], cwd=root, env=env,
+        capture_output=True, text=True, timeout=timeout,
     )
+
+
+def rebuild_warehouse(root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Build from the transforms and CSVs in the supplied fixture."""
+    proc = _run_pipeline(root, ["pipeline/run.py"], timeout=90)
     return {"ok": proc.returncode == 0, "stdout": proc.stdout[-2000:], "stderr": proc.stderr[-2000:]}
 
 
-def run_invariants() -> TestReport:
+def run_invariants(root: Path = REPO_ROOT) -> TestReport:
     """Run the pipeline invariant suite; parse structured results from junit xml."""
-    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as f:
-        xml_path = f.name
-    proc = subprocess.run(
-        ["uv", "run", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    try:
-        root = ET.parse(xml_path).getroot()
-    except ET.ParseError:
-        return TestReport(
-            total=0, passed=0, failed=1,
-            failures=[TestFailure(name="pytest", message=proc.stderr[-800:] or "junit parse error")],
+    with tempfile.TemporaryDirectory(prefix="blackbox-invariants-") as tmp:
+        xml_path = Path(tmp) / "invariants.xml"
+        proc = _run_pipeline(
+            root,
+            ["-m", "pytest", "--rootdir=.", "-p", "no:cacheprovider", "pipeline/invariants",
+             "-q", f"--junitxml={xml_path}"],
+            timeout=120,
         )
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    total = int(suite.get("tests", 0))
-    errors = int(suite.get("errors", 0))
-    failed = int(suite.get("failures", 0)) + errors
-    skipped = int(suite.get("skipped", 0))
-    failures = []
-    for case in suite.iter("testcase"):
-        for bad in list(case.iter("failure")) + list(case.iter("error")):
-            failures.append(
-                TestFailure(
-                    name=f"{case.get('classname', '')}::{case.get('name', '')}",
-                    message=(bad.get("message") or "")[:400],
-                )
-            )
-    return TestReport(total=total, passed=total - failed - skipped, failed=failed, failures=failures)
+        report = read_invariant_report(xml_path)
+        if report.total and proc.returncode != (1 if report.failed else 0):
+            return invalid(f"pytest exit code {proc.returncode} inconsistent with report")
+        return report
 
 
 # -- helpers ------------------------------------------------------------------
