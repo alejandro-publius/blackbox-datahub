@@ -264,6 +264,8 @@ make setup
 make judge-check
 ```
 
+The [report validator](backend/blackbox/invariants.py) compares all 32 test names and their individual outcomes with the suite totals. A missing check replaced by a duplicate still gives 32 rows. The [regression tests](tests/test_invariant_reports.py) show why the repair fails in that case. If you intentionally change the fixture dates or suite, update the expected names too.
+
 Expect all 32 checks on the healthy pipeline to pass. The command also runs backend tests, checks the frontend build and scans tracked files for secrets. It restores the demo incident data at the end. You can run these checks without an Anthropic key or a live DataHub instance. The [live demo](#quickstart) requires both.
 
 | | |
