@@ -11,14 +11,14 @@ import re
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
 from .config import REPO_ROOT, settings
-from .models import DailyPoint, MetricSnapshot, TestFailure, TestReport
+from .invariants import invalid, read_invariant_report
+from .models import DailyPoint, MetricSnapshot, TestReport
 
 _READONLY_RE = re.compile(r"^\s*(select|with|describe|show|explain)\b", re.IGNORECASE)
 
@@ -245,47 +245,15 @@ def run_invariants(root: Path = REPO_ROOT) -> TestReport:
     with tempfile.TemporaryDirectory(prefix="blackbox-invariants-") as tmp:
         xml_path = Path(tmp) / "invariants.xml"
         proc = _run_pipeline(
-            root, ["-m", "pytest", "-p", "no:cacheprovider", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
+            root,
+            ["-m", "pytest", "--rootdir=.", "-p", "no:cacheprovider", "pipeline/invariants",
+             "-q", f"--junitxml={xml_path}"],
             timeout=120,
         )
-        try:
-            return _invariant_report(ET.parse(xml_path).getroot(), proc.returncode)
-        except (OSError, ET.ParseError, ValueError, KeyError) as exc:
-            return TestReport(
-                total=0, passed=0, failed=1,
-                failures=[TestFailure(name="pytest", message=f"{exc}: {proc.stderr[-500:]}")],
-            )
-
-
-def _invariant_report(root: ET.Element, returncode: int) -> TestReport:
-    """Check the pytest exit code and individual cases against its single summary."""
-    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-    if len(suites) != 1:
-        raise ValueError("expected a single pytest suite")
-    suite = suites[0]
-    cases = suite.findall("testcase")
-    total = int(suite.attrib["tests"])
-    names = {(case.get("classname"), case.attrib["name"]) for case in cases}
-    if not total or total != len(cases) or total != len(names):
-        raise ValueError("missing or duplicate invariant results")
-    counts = {}
-    for outcome, attr in (("failure", "failures"), ("error", "errors"), ("skipped", "skipped")):
-        counts[attr] = sum(case.find(outcome) is not None for case in cases)
-        if counts[attr] != int(suite.attrib[attr]):
-            raise ValueError(f"inconsistent pytest {attr} count")
-    failed = counts["failures"] + counts["errors"]
-    if returncode != (1 if failed else 0):
-        raise ValueError(f"pytest exit code {returncode} inconsistent with report")
-    failures = []
-    for case in cases:
-        for bad in list(case.iter("failure")) + list(case.iter("error")):
-            failures.append(
-                TestFailure(
-                    name=f"{case.get('classname', '')}::{case.get('name', '')}",
-                    message=(bad.get("message") or "")[:400],
-                )
-            )
-    return TestReport(total=total, passed=total - failed - counts["skipped"], failed=failed, failures=failures)
+        report = read_invariant_report(xml_path)
+        if report.total and proc.returncode != (1 if report.failed else 0):
+            return invalid(f"pytest exit code {proc.returncode} inconsistent with report")
+        return report
 
 
 # -- helpers ------------------------------------------------------------------

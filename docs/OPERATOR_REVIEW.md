@@ -67,7 +67,7 @@ A raw value of 725 represents $7.25 for the affected provider and $725 for the o
 | Can an unrelated outlier justify a diagnosis? | [Evidence checks](../tests/test_engine.py) and [both fixture modes](../tests/test_decision_replay.py) |
 | Can an old or repeated approval run? | [Review API](../tests/test_review.py) and [browser flows](../tests/e2e_review.py) |
 | Are the tested, installed and committed bytes identical? | [Candidate and interruption tests](../tests/test_candidate.py) |
-| Does a skipped test count? | [Completion claims](../tests/test_completion_claims.py) |
+| Can a different or skipped test count as a pass? | [Expected case names](../tests/test_invariant_reports.py) and [completion claims](../tests/test_completion_claims.py) |
 | Can a missing record look complete? | [DataHub history](../tests/test_datahub_history.py) and [GitHub publication](../tests/test_repair_pr.py) |
 | What can the DataHub helper see? | [Local setup checks](../tests/test_quickstart.py), [SDK metadata and a local MCP subprocess](../tests/test_metadata_contracts.py) |
 | Are failed and skipped trials distinguished? | [Harness lifecycle](../tests/test_eval_harness.py) and [evaluation guide](../evals/README.md) |

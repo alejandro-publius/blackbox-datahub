@@ -1,9 +1,10 @@
-# ◼ BlackBox — Autonomous Data Incident Response
-🏆 BlackBox won the **Grand Prize** at the Build with DataHub Agent Hackathon in September 2026, out of 600+ projects — [DataHub's write-up](https://datahub.com/blog/meet-the-winners-of-build-with-datahub-the-agent-hackathon/) · [Devpost project page](https://devpost.com/software/project-blackbox)
+# BlackBox
 
-BlackBox investigates why a revenue metric changed, proposes a SQL repair, and asks an operator to review it. The interesting question is **which wrong repairs can still pass the tests?**
+**[Grand Prize, Build with DataHub 2026](https://datahub.com/blog/meet-the-winners-of-build-with-datahub-the-agent-hackathon/)** · [Devpost](https://devpost.com/software/project-blackbox)
 
-In the synthetic example, the same payment provider takes every order after a migration date. A repair that keys on the date passes **all 32 checks**, just like a provider-specific repair. Vary the two independently and it gets **6 of 12** orders right. The provider-specific repair gets **12 of 12**. [Run the comparison and inspect the assumptions](docs/OPERATOR_REVIEW.md).
+BlackBox investigates why a revenue metric changed, proposes a SQL repair and asks an operator to review it. In the [original synthetic incident](examples/sample-incident/incident_state.json), a provider sent cents where the warehouse expected dollars. The [agent’s repair](https://github.com/alejandro-publius/blackbox-datahub/pull/1) brought daily revenue from **$2,737,323.50** to **$27,373.23**. Passing checks rose from **25/32 to 32/32**.
+
+**Could a wrong repair pass the same tests?** The new provider handles every order after the migration. A repair that uses only the date passes all 32 checks too. When the test varies date and provider independently, the date rule gets **6 of 12** orders right. The provider rule gets **12 of 12**. [Run the comparison](docs/OPERATOR_REVIEW.md) or [compare the original trials with and without DataHub](#what-changed-without-datahub).
 
 [![CI](https://github.com/alejandro-publius/blackbox-datahub/actions/workflows/ci.yml/badge.svg)](https://github.com/alejandro-publius/blackbox-datahub/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -32,6 +33,8 @@ make e2e
 ```
 
 `make judge-check` builds a separate healthy fixture, runs backend tests and all 32 invariants, lints and builds the frontend, and checks tracked files for credential patterns. It leaves the current demo data in place. `make e2e` needs free ports 3000 and 8400. To use an existing Chromium binary, set `BLACKBOX_CHROMIUM` to its path. These checks do not call a live model, update DataHub or publish a pull request.
+
+The [report reader](backend/blackbox/invariants.py) compares the 32 expected test names, their individual outcomes and the JUnit totals. Substituting another passing test cannot hide a missing check. Review the names when changing the pinned dates or suite. This verifies the reported identities, while the test implementations still need code review.
 
 ## How the operator decides
 
@@ -133,7 +136,16 @@ The screenshots, [11-check evaluation](evals/results/run_0007.json), [sample tra
   <img src="docs/screenshots/05-datahub-incident.png" alt="Real incident raised in DataHub" width="49%">
 </p>
 
-The fixture uses deterministic synthetic orders, a payment migration and a stale currency feed. In [run 0007](evals/results/run_0007.json), the agent made 24 tool calls across 13 turns. The reported revenue was about 93.3× its reference. The repair normalized the affected provider’s values and returned the KPI to 0.93× its reference. This is one constructed case. It does not measure reliability on other pipelines.
+### What changed without DataHub?
+
+[Run 0007](evals/results/run_0007.json) tested the same synthetic incident once in each configuration.
+
+| Configuration | Found the cause | Tool calls | Turns | Final stage |
+|---|---|---:|---:|---|
+| DataHub enabled | Yes | 24 | 13 | `WRITEBACK_COMPLETE` |
+| DataHub disabled | Yes | 32 | 17 | `VERIFIED` |
+
+With `BLACKBOX_DISABLE_DATAHUB=true`, the agent could read all five transforms. The harness relaxed the citation requirement and disabled writeback. One pair with different evidence requirements cannot establish how often DataHub helps or how it affects cost on a larger warehouse.
 
 The original [architecture](docs/ARCHITECTURE.md), [acceptance checklist](docs/ACCEPTANCE.md), [demo script](docs/DEMO_SCRIPT.md), [rubric review](docs/JUDGE_SCORECARD.md) and [Figma designs](https://www.figma.com/design/8wzbrWC5OTte3iUgh66XOp) describe the submission. Use the [operator guide](docs/OPERATOR_REVIEW.md) for current behavior.
 

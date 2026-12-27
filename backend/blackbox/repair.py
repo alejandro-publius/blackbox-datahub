@@ -165,9 +165,8 @@ def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
     """Rebuild the warehouse with the patched transform, run the full invariant
     suite, and recompute the KPI. Success = all tests pass AND KPI back in range.
 
-    "All tests pass" means every collected test passed, not merely that none
-    failed: a skipped invariant checked nothing, so a suite of 32 skips must not
-    count as a verified repair."""
+    Verification checks every named invariant and the pytest completion status.
+    A missing, substituted or skipped invariant withholds approval."""
     build = warehouse.rebuild_warehouse()
     if not build["ok"]:
         report = TestReport(total=0, passed=0, failed=1, failures=[])

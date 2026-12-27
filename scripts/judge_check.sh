@@ -53,16 +53,18 @@ fi
 check_report() {
   uv run python - "$1" "$2" <<'PY'
 import sys
-import xml.etree.ElementTree as ET
+from blackbox.invariants import all_invariants_passed, read_invariant_report, read_unit_report
 
-from blackbox.verification import EXPECTED_INVARIANTS, invariants_passed
-from blackbox.warehouse import _invariant_report
-
-report = _invariant_report(ET.parse(sys.argv[1]).getroot(), returncode=0)
-if report.passed != report.total:
+if sys.argv[2] == "invariants":
+    report = read_invariant_report(sys.argv[1])
+    passed = all_invariants_passed(report)
+else:
+    report = read_unit_report(sys.argv[1])
+    passed = report.total > 0 and report.passed == report.total and not report.failures
+if not passed:
+    for failure in report.failures:
+        print(f"{failure.name} {failure.message}", file=sys.stderr)
     sys.exit(f"{report.passed}/{report.total} tests passed. Skips are incomplete.")
-if sys.argv[2] == "invariants" and not invariants_passed(report):
-    sys.exit(f"Expected {EXPECTED_INVARIANTS} invariants. Found {report.total}.")
 print(f"{report.passed}/{report.total}")
 PY
 }
@@ -80,7 +82,7 @@ fi
 # ── 2. invariants on the healthy fixture: must be exactly N/N ───────────────
 echo "③ pipeline invariants on the healthy fixture …"
 if [ "$fixture_ok" = "1" ] \
-   && uv run pytest "$work/pipeline/invariants" -q -p no:warnings --junitxml="$work/inv.xml" \
+   && uv run pytest --rootdir="$work" "$work/pipeline/invariants" -q -p no:warnings --junitxml="$work/inv.xml" \
    && counts=$(check_report "$work/inv.xml" invariants); then
   step "healthy pipeline:" "$counts" PASS
 else

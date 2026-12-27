@@ -2,20 +2,12 @@
 
 import math
 
+from .invariants import all_invariants_passed
 from .models import MetricSnapshot, TestReport
-
-# Pinned alongside the healthy-fixture job in .github/workflows/ci.yml.
-# A clean result on a subset of the suite does not verify this pipeline.
-EXPECTED_INVARIANTS = 32
 
 
 def invariants_passed(report: TestReport | None) -> bool:
-    return (
-        report is not None
-        and report.passed == report.total == EXPECTED_INVARIANTS
-        and report.failed == 0
-        and not report.failures
-    )
+    return report is not None and all_invariants_passed(report)
 
 
 def repair_passed(report: TestReport | None, metric: MetricSnapshot | None) -> bool:

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from blackbox import repair, warehouse
+from blackbox import invariants, repair, warehouse
 from blackbox.config import settings
 from blackbox.datahub import writeback
 from blackbox.models import IncidentState, MetricSnapshot, ProposedPatch, Writeback
@@ -93,9 +93,12 @@ def test_verify_repair_requires_every_invariant_to_pass(monkeypatch, total, pass
 def test_pytest_must_finish_with_consistent_results(monkeypatch, exit_code, modification):
     def run(command, **kwargs):
         xml_path = Path(command[-1].split("=", 1)[1])
-        cases = [f'<testcase name="check_{n}"/>' for n in range(32)]
+        cases = [
+            f'<testcase name="{name}" classname="{invariants.CLASS}"/>'
+            for name in sorted(invariants.EXPECTED)
+        ]
         if modification == "skipped":
-            cases[0] = '<testcase name="check_0"><skipped/></testcase>'
+            cases[0] = cases[0].replace("/>", "><skipped/></testcase>")
         if modification == "duplicate":
             cases[0] = cases[1]
         if modification == "missing":
