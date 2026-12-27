@@ -3,6 +3,7 @@ can be launched from anywhere inside the repository."""
 
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,6 +33,8 @@ class Settings(BaseSettings):
     blackbox_disable_datahub: bool = False
 
     blackbox_api_port: int = 8400
+    # Single local operator. An unset secret leaves all HTTP mutations disabled.
+    blackbox_operator_token: SecretStr = SecretStr("")
 
     # Autonomous PR publication (env BLACKBOX_CREATE_PR). OFF by default: the demo and
     # the evals must never push to a remote. When true, a VERIFIED repair additionally

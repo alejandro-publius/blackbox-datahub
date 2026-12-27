@@ -12,12 +12,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .. import repair, warehouse
+from .. import candidate, repair, review, warehouse
 from ..models import (
     EvidenceItem,
     Hypothesis,
     IncidentStage,
     IncidentState,
+    Writeback,
 )
 from ..store import IncidentStore
 from .evidence import ANOMALY_RATIO_THRESHOLD, all_clear_problem, confirmation_problems
@@ -167,7 +168,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "propose_repair",
-        "description": "Propose the FULL new content of one pipeline transform file as the repair. The system computes the real diff, applies it, rebuilds the warehouse, reruns the entire invariant suite and the KPI. Iterate if verification fails.",
+        "description": "Propose one complete SQL transform. Use one CREATE OR REPLACE TABLE statement targeting the original table. The operator reviews the diff before execution in the web app. Automated evaluations test the proposal directly.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -335,7 +336,9 @@ class ToolExecutor:
     # --------------------------------------------------------------- dispatch
 
     def dispatch(self, name: str, args: dict[str, Any]) -> str:
-        if self.finished or self.state.stage in (IncidentStage.FAILED, IncidentStage.NO_INCIDENT):
+        if self.finished or self.state.review or self.state.stage in (
+            IncidentStage.FAILED, IncidentStage.NO_INCIDENT, IncidentStage.DECLINED
+        ):
             return self._result({"error": "this investigation has ended"})
         try:
             handler = getattr(self, f"t_{name}", None)
@@ -540,6 +543,8 @@ class ToolExecutor:
         )
         if problems:
             return {"error": "root cause NOT accepted: " + "; ".join(problems)}
+        if self.state.input_revision:
+            candidate.require_current(self.state)
         from ..models import RootCause
 
         self.state.root_cause = RootCause(
@@ -559,7 +564,7 @@ class ToolExecutor:
 
             wb = wb_mod.raise_incident(self.state)
             self.state.writeback = wb
-            self._record("writeback", "datahub", "DataHub incident raised (ACTIVE)", wb.detail, wb.model_dump())
+            self._record("writeback", "datahub", "DataHub acknowledged the incident", wb.detail, wb.model_dump())
         except Exception as e:
             self._record("writeback", "datahub", "DataHub incident raise failed", str(e), None)
         return {"ok": True, "message": "root cause accepted with machine-checked evidence"}
@@ -570,6 +575,8 @@ class ToolExecutor:
             return {"error": "declare_no_incident requires valid evidence_ids"}
         if problem := all_clear_problem(self.state, cited):
             return {"error": f"declare_no_incident NOT accepted: {problem}"}
+        if self.state.input_revision:
+            candidate.require_current(self.state)
         self.state.stage = IncidentStage.NO_INCIDENT
         self.state.final_summary = reasoning
         for n in self.state.nodes:
@@ -579,6 +586,8 @@ class ToolExecutor:
         return {"ok": True}
 
     def t_propose_repair(self, file: str, new_content: str, reasoning: str) -> Any:
+        if self.state.review:
+            return {"error": "a proposal is already recorded for this incident"}
         if self.state.root_cause is None:
             return {"error": "confirm_root_cause before proposing a repair"}
         if self.state.stage not in (
@@ -597,24 +606,41 @@ class ToolExecutor:
         self.state.patch = patch
         self._advance(IncidentStage.REPAIR_GENERATED)
         self._record("patch", "git", f"Patch proposed: {file}", reasoning[:300], {"diff": patch.diff})
+        if self.state.operator:
+            self.state.review = review.request_review(self.state)
+            self.finished = True
+            self._save()
+            return {"review_required": True, "message": "draft saved. No SQL has been applied"}
         self._save()
 
         return self.verify_proposal()
 
     def verify_proposal(self) -> Any:
         """Execute the recorded candidate. Only the controller can call this method."""
-        from .. import candidate
-
         patch = self.state.patch
         if not self.allow_repair or self.state.root_cause is None or not patch or patch.status != "proposed":
             raise ValueError("verification requires a pending proposal")
+        if self.state.operator or self.state.review:
+            if not self.state.review or self.state.review.decision != "approved":
+                raise ValueError("review the proposal before verification")
+            review.require_fresh(self.state)
+        if mismatch := self._repair_target_mismatch(patch.file):
+            raise ValueError(mismatch)
         self._advance(IncidentStage.REPAIR_TESTING)
+        self.state.final_summary = None
         patch.status = "testing"
         self._save()
 
         report, snapshot, ok = candidate.verify_and_install(self.state)
         self.state.tests_after = report
         self.state.metric_after = snapshot
+        if snapshot is None:
+            patch.status = "rejected"
+            self._record(
+                "test", "pipeline", "Candidate build failed", "No post-repair KPI was produced.",
+                {"tests": report.model_dump(), "metric": None},
+            )
+            return {"verified": False, "tests": report.model_dump(), "message": "build failed"}
         self._record(
             "test", "pipeline", "Post-repair verification",
             f"{report.passed}/{report.total} tests passed; KPI ratio {snapshot.anomaly_ratio:.2f}x",
@@ -622,6 +648,9 @@ class ToolExecutor:
         )
         if not ok:
             patch.status = "rejected"
+            # The attempted candidate stayed in a temporary fixture. Its KPI
+            # belongs to the evidence above, never to the live dashboard.
+            self.state.metric_after = None
             return {
                 "verified": False,
                 "tests": report.model_dump(),
@@ -635,6 +664,7 @@ class ToolExecutor:
         self._set_node_status(rc_urn, "repaired")
         for urn in self._downstream_of(rc_urn):
             self._set_node_status(urn, "healthy", only_if={"affected", "suspicious", "investigating"})
+        self._save()
         # real git artifact
         try:
             artifact = repair.make_git_artifact(
@@ -647,6 +677,7 @@ class ToolExecutor:
             )
         except Exception as e:
             self._record("patch", "git", "Git artifact creation failed", str(e), None)
+        self._save()
         # Optional, opt-in (BLACKBOX_CREATE_PR): publish the verified fix as a real
         # GitHub PR. This runs strictly AFTER verification and is fully isolated —
         # any failure becomes an evidence item and the incident stays VERIFIED.
@@ -659,27 +690,38 @@ class ToolExecutor:
                 self._record(
                     "patch", "git", "PR publication failed", f"{type(e).__name__}: {e}", None
                 )
-        self._save()
+            self._save()
         # durable writeback into DataHub
         try:
             from ..datahub import writeback
 
+            if not self.state.git_artifact:
+                raise ValueError("The repair passed locally, but Git did not record it. DataHub update withheld.")
+            if self.state.review:
+                repair.require_installed(patch)
             wb = writeback.resolve_incident(self.state)
-            self.state.writeback = wb
-            self._record("writeback", "datahub", "DataHub writeback", wb.detail, wb.model_dump())
-            if wb.status == "complete":
-                self._advance(IncidentStage.WRITEBACK_COMPLETE)
         except Exception as e:
-            from ..models import Writeback
-
-            self.state.writeback = Writeback(status="failed", detail=str(e))
+            old = self.state.writeback
+            wb = Writeback(incident_urn=old.incident_urn if old else None, status="partial", detail=str(e))
+        self.state.writeback = wb
+        self._record("writeback", "datahub", "DataHub writeback", wb.detail, wb.model_dump())
+        if wb.status == "complete" and wb.incident_urn:
+            self._advance(IncidentStage.WRITEBACK_COMPLETE)
+        message = (
+            "The verified repair was committed and the DataHub update was confirmed."
+            if self.state.stage == IncidentStage.WRITEBACK_COMPLETE
+            else "The local repair passed verification. The DataHub update is incomplete."
+        )
+        if self.state.review:
+            self.state.final_summary = message
+        self._save()
         return {
             "verified": True,
             "tests": report.model_dump(),
             "kpi_anomaly_ratio": snapshot.anomaly_ratio,
             "git": self.state.git_artifact.model_dump() if self.state.git_artifact else None,
             "writeback": self.state.writeback.model_dump() if self.state.writeback else None,
-            "message": "repair verified end-to-end — call finish with the final report",
+            "message": message,
         }
 
     def t_finish(self, summary: str) -> Any:

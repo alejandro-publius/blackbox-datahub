@@ -11,6 +11,7 @@ from blackbox.models import (
     IncidentState,
     MetricSnapshot,
     ProposedPatch,
+    RepairReview,
     RootCause,
     TestReport as InvariantReport,
 )
@@ -98,6 +99,83 @@ def state():
             kpi_day="2026-08-09", revenue=10.0, expected_revenue=10.0, anomaly_ratio=1.0, status="ok"
         ),
     )
+
+
+@pytest.fixture
+def reviewed(graph):
+    incident = state()
+    incident.id = "inc_fedcba9876"
+    incident.operator = "local-operator"
+    incident.writeback = writeback.raise_incident(incident)
+    incident.review = RepairReview(
+        fingerprint="a" * 64, expires_at="2027-01-01T00:00:00+00:00", publish_pr=False, decision="approved"
+    )
+    incident.patch.status = "verified"
+    graph.calls.clear()
+    return incident
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reviewed_resolution_recognizes_both_marker_formats(graph, reviewed, legacy):
+    info = graph.incidents[INCIDENT]
+    if legacy:
+        info.description = (
+            f"Reported symptom: Bad sales.\n\nEvidence (details; see BlackBox incident {reviewed.id})."
+        )
+    assert writeback.resolve_incident(reviewed).status == "complete"
+    assert graph.calls == ["updateIncidentStatus", "updateDescription", "addTags"]
+
+
+@pytest.mark.parametrize("change", ["missing", "title", "asset", "marker", "legacy", "resolved", "active"])
+def test_reviewed_resolution_leaves_changed_or_unavailable_incidents_untouched(graph, reviewed, change):
+    info = graph.incidents[INCIDENT]
+    if change == "missing":
+        graph.incidents.clear()
+    elif change == "title":
+        info.title = "[BlackBox] A different diagnosis"
+    elif change == "asset":
+        info.entities = ["elsewhere"]
+    elif change == "marker":
+        info.description = (
+            f"BlackBox incident inc_0123456789\n\nMistake; see BlackBox incident {reviewed.id})."
+        )
+    elif change == "legacy":
+        info.description = (
+            "Reported symptom: Bad sales.\n\nEvidence (details; see BlackBox incident inc_0123456789)."
+        )
+    elif change == "resolved":
+        info.status = SimpleNamespace(state="RESOLVED", stage="NO_ACTION_REQUIRED")
+    else:
+        info.status = SimpleNamespace(state="ACTIVE", stage="TRIAGE")
+    result = writeback.resolve_incident(reviewed)
+    assert result.status == "partial" and result.incident_urn == INCIDENT
+    assert not graph.calls
+
+
+def test_already_fixed_retry_completes_missing_docs_without_overwriting_status(graph, reviewed):
+    info = graph.incidents[INCIDENT]
+    info.status = SimpleNamespace(state="RESOLVED", stage="FIXED", message="Reviewed by the on-call team")
+    assert writeback.resolve_incident(reviewed).status == "complete"
+    assert graph.calls == ["updateDescription", "addTags"]
+    assert info.status.message == "Reviewed by the on-call team"
+
+
+def test_reviewed_resolution_still_checks_the_result_after_an_active_pre_read(graph, reviewed):
+    graph.stale = "updateIncidentStatus"
+    result = writeback.resolve_incident(reviewed)
+    assert result.status == "partial" and result.incident_urn == INCIDENT
+    assert graph.calls == ["updateIncidentStatus"]
+
+
+@pytest.mark.parametrize("decision", [None, "pending", "declined"])
+def test_operator_resolution_requires_approval_before_any_mutation(graph, reviewed, decision):
+    reviewed.writeback = None
+    if decision is None:
+        reviewed.review = None
+    else:
+        reviewed.review.decision = decision
+    assert writeback.resolve_incident(reviewed).status == "failed"
+    assert not graph.calls
 
 
 @pytest.mark.parametrize("reply", [{}, {"raiseIncident": None}, {"raiseIncident": DATASET}])

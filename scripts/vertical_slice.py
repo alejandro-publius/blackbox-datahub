@@ -1,35 +1,60 @@
 """First end-to-end vertical slice, run directly against the engine (no UI):
 broken KPI -> investigate -> root cause -> repair -> verify -> writeback.
 
-Run: uv run python scripts/vertical_slice.py [--pause]
+Run: uv run --frozen python scripts/vertical_slice.py [--unattended]
 """
 
 import argparse
 import json
 
-from blackbox.agent.investigator import run_investigation, run_repair_phase
+from blackbox import review
+from blackbox.agent.investigator import run_approved_repair, run_investigation, run_repair_phase
+from blackbox.config import settings
 from blackbox.models import IncidentStage, IncidentState
 from blackbox.store import IncidentStore
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pause", action="store_true", help="two-phase flow (like the demo UI)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--pause", action="store_true", help="review the SQL before applying it (default)")
+    mode.add_argument(
+        "--unattended", action="store_true",
+        help="allow automatic local repair and DataHub updates in a disposable demo. No GitHub publication",
+    )
     ap.add_argument(
         "--report",
         default="Revenue just jumped roughly 100x on the executive dashboard. Is this real?",
     )
     args = ap.parse_args()
+    if args.unattended and settings.blackbox_create_pr:
+        ap.error("Set BLACKBOX_CREATE_PR=false for an unattended run")
 
     store = IncidentStore()
-    state = IncidentState(report_text=args.report)
+    state = IncidentState(report_text=args.report, operator=None if args.unattended else "local-cli")
     store.save(state)
     print("incident:", state.id, flush=True)
 
-    final = run_investigation(state.id, store, pause_before_repair=args.pause)
-    if args.pause and final.stage == IncidentStage.ROOT_CAUSE_CONFIRMED:
-        print("phase 1 complete; authorizing repair phase", flush=True)
+    final = run_investigation(state.id, store, pause_before_repair=not args.unattended)
+    if not args.unattended and final.stage == IncidentStage.ROOT_CAUSE_CONFIRMED:
+        print("Generating a draft for review", flush=True)
         final = run_repair_phase(state.id, store)
+        if final.review and final.patch:
+            print("Diagnosis:", final.root_cause.summary)
+            print("Asset:", final.root_cause.asset_urn, "Field:", final.root_cause.field)
+            print("Base:", final.patch.base_commit, "Expires:", final.review.expires_at)
+            print(final.patch.diff)
+            print("A passing repair will be installed, committed locally and sent for DataHub resolution.")
+            if final.review.publish_pr and final.review.publish_target:
+                print("Also push a branch and request a GitHub PR against", final.review.publish_target)
+            try:
+                approved = input("Apply if all checks pass? Type approve to proceed: ") == "approve"
+            except (EOFError, KeyboardInterrupt):
+                approved = False
+            review.decide(final, "local-cli", final.review.fingerprint, approved)
+            store.save(final)
+            if approved:
+                final = run_approved_repair(state.id, store)
 
     print("\n=== FINAL ===")
     print("stage:", final.stage.value)

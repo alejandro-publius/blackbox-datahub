@@ -2,8 +2,8 @@
 
 DataHub OSS has no top-level incident(urn:) query (docs/SKILL_VALIDATION.md).
 Read the incidentInfo aspect by URN to check the latest visible state and stage.
-This cannot verify future persistence or UI indexing. Dataset description
-updates are whole-field writes and offer no protection against concurrent edits.
+This cannot verify future persistence or UI indexing. Neither the status check
+nor a whole-description write prevents a concurrent edit after the last read.
 If a read is unavailable or stale, retain the URN and report a partial write.
 """
 
@@ -57,6 +57,36 @@ def _incident_urn(value: object) -> str:
     return value
 
 
+def _incident_title(summary: str) -> str:
+    return f"{INCIDENT_PREFIX}{summary}"[:200]
+
+
+def _reviewed_fix_needed(graph, urn: str, state: IncidentState) -> bool:
+    """Recheck the reviewed target before closing it. Preserve any other disposition."""
+    from datahub.metadata.schema_classes import IncidentInfoClass
+
+    info = graph.get_aspect(_incident_urn(urn), IncidentInfoClass)
+    rc = state.root_cause
+    if not info or not rc or info.title != _incident_title(rc.summary) or rc.asset_urn not in info.entities:
+        raise RuntimeError("cannot confirm the reviewed incident and root-cause asset")
+    description = info.description or ""
+    marker = f"BlackBox incident {state.id}"
+    # Older incidents ended with the marker. Never accept a conflicting leading ID.
+    if description.startswith("BlackBox incident "):
+        matches = description.startswith(f"{marker}\n\n")
+    else:
+        matches = description.endswith(f"; see {marker}).")
+    if not matches:
+        raise RuntimeError("incident marker does not match the reviewed repair")
+
+    status = info.status.state, info.status.stage
+    if status == ("RESOLVED", "FIXED"):
+        return False  # Retry missing documentation or tag without replacing the status message.
+    if status != ("ACTIVE", "INVESTIGATION"):
+        raise RuntimeError("incident status changed since diagnosis, leaving it untouched")
+    return True
+
+
 def _set_status(graph, urn: str, stage: str, message: str) -> None:
     from datahub.metadata.schema_classes import IncidentInfoClass
 
@@ -97,14 +127,14 @@ def raise_incident(state: IncidentState) -> Writeback:
         variables={
             "input": {
                 "type": "OPERATIONAL",
-                "title": f"{INCIDENT_PREFIX}{rc.summary}"[:200],
+                "title": _incident_title(rc.summary),
                 "description": description[:4500],
                 "resourceUrns": resource_urns,
                 "priority": "CRITICAL",
                 "status": {
                     "state": "ACTIVE",
                     "stage": "INVESTIGATION",
-                    "message": "Root cause confirmed by BlackBox with machine-checked evidence; repair in progress.",
+                    "message": "BlackBox recorded a diagnosis with supporting evidence. Repair is pending.",
                 },
             }
         },
@@ -123,12 +153,19 @@ def resolve_incident(state: IncidentState) -> Writeback:
     from ..config import settings
 
     wb = state.writeback
-    if settings.blackbox_disable_datahub or not repair_passed(state.tests_after, state.metric_after):
+    blocked = None
+    if settings.blackbox_disable_datahub:
+        blocked = "DataHub is disabled"
+    elif (state.operator or state.review) and (not state.review or state.review.decision != "approved"):
+        blocked = "Operator approval is missing"
+    elif not repair_passed(state.tests_after, state.metric_after):
+        blocked = "Repair is unverified"
+    if blocked:
         urn = wb.incident_urn if wb else None
         return Writeback(
             incident_urn=urn,
             status="partial" if urn else "failed",
-            detail="DataHub is disabled" if settings.blackbox_disable_datahub else "Repair is unverified",
+            detail=blocked,
         )
     if wb is None or not wb.incident_urn:
         wb = raise_incident(state)
@@ -146,7 +183,9 @@ def resolve_incident(state: IncidentState) -> Writeback:
     ]
     message = " | ".join(p for p in message_parts if p)
     try:
-        _set_status(_graph(), wb.incident_urn, "FIXED", message)
+        graph = _graph()
+        if state.review is None or _reviewed_fix_needed(graph, wb.incident_urn, state):
+            _set_status(graph, wb.incident_urn, "FIXED", message)
     except Exception as e:
         return Writeback(
             incident_urn=wb.incident_urn,

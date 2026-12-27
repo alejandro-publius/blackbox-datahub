@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import json
 import re
 import subprocess
 import tempfile
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import REPO_ROOT, settings
-from .models import GitArtifact, IncidentState, MetricSnapshot, ProposedPatch, TestReport
+from .models import GitArtifact, IncidentStage, IncidentState, MetricSnapshot, ProposedPatch, TestReport
 from . import warehouse
 from .verification import repair_passed
 
@@ -135,6 +136,31 @@ def revert_patch(patch: ProposedPatch) -> None:
     patch.status = "rejected"
 
 
+def restore_demo_transform(store) -> None:
+    """Only undo a recorded installation whose bytes and backup still match."""
+    status = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "pipeline/transforms"],
+        cwd=REPO_ROOT, text=True,
+    ).splitlines()
+    backups = list(settings.transforms_dir.glob("*.sql.orig"))
+    if not status and not backups:
+        return
+    for incident_id in store.list_ids():
+        state = store.get(incident_id)
+        patch = state.patch if state else None
+        if not patch or patch.status not in ("testing", "applied", "verified") or not patch.after_sha256:
+            continue
+        if backups != [REPO_ROOT / f"{patch.file}.orig"]:
+            continue
+        # A global Git ignore rule may hide the .orig backup.
+        if [s for s in status if s != f"?? {patch.file}.orig"] != [f" M {patch.file}"]:
+            continue
+        if digest(_resolve_transform(patch.file).read_bytes()) == patch.after_sha256:
+            revert_patch(patch.model_copy())
+            return
+    raise ValueError("Unrecognized transform edits or backups. Preserve or commit them before resetting")
+
+
 def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
     """Rebuild the warehouse with the patched transform, run the full invariant
     suite, and recompute the KPI. Success = all tests pass AND KPI back in range.
@@ -216,10 +242,6 @@ PR_TITLE_MAX = 72
 
 def _run(cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout)
-
-
-def _stderr(proc: subprocess.CompletedProcess) -> str:
-    return " ".join(((proc.stderr or "") + " " + (proc.stdout or "")).split())[:400]
 
 
 def _num(v: Any, nd: int = 2) -> str:
@@ -453,63 +475,142 @@ def build_pr_body(state: IncidentState) -> str:
 # ------------------------------------------------------------------ publish
 
 
-def _has_origin() -> bool:
-    return "origin" in _run(["git", "remote"], timeout=15).stdout.split()
+_OID = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
+_GITHUB_ORIGIN = re.compile(
+    r"(?:https://(?:[^/?#@\s\\]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _local_git(*args: str) -> str | None:
+    """Only accept a single line. Git pushes to *all* configured push URLs."""
+    result = _run(["git", *args], timeout=15)
+    lines = result.stdout.splitlines()
+    return lines[0] if result.returncode == 0 and len(lines) == 1 else None
+
+
+def publication_target() -> str | None:
+    """Resolve owner/name:base from local Git metadata only, excluding any URL credentials."""
+    if not settings.blackbox_create_pr:
+        return None
+    try:
+        origin = _GITHUB_ORIGIN.fullmatch(_local_git("remote", "get-url", "--push", "--all", "origin") or "")
+        if not origin or origin[2] in (".", "..", ".git"):
+            return None
+        ref = _local_git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        prefix = "refs/remotes/origin/"
+        if not ref or not ref.startswith(prefix):
+            return None
+        base = ref[len(prefix):]
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", base)
+            or ".." in base or base.endswith(".") or base == "HEAD"
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in base.split("/"))
+        ):
+            return None
+        head = _local_git("rev-parse", "--verify", "HEAD")
+        if not head or not _OID.fullmatch(head) or _local_git("rev-parse", "--verify", ref) != head:
+            return None
+        return f"{origin[1]}/{origin[2]}:{base}"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _gh_ready() -> bool:
     try:
-        return _run(["gh", "auth", "status"], timeout=30).returncode == 0
+        return _run(["gh", "auth", "status", "--hostname", "github.com"], timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def try_create_pr(artifact: GitArtifact, title: str, body: str) -> dict[str, Any]:
+def _confirmed_pr(
+    artifact: GitArtifact, repo: str, base: str, base_commit: str, reported_url: str,
+) -> str | None:
+    """A successful create or a matching branch name alone does not prove which PR is open."""
+    view = _run([
+        "gh", "pr", "view", artifact.branch, "--repo", f"github.com/{repo}",
+        "--json", "url,state,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid",
+    ])
+    if view.returncode != 0:
+        return None
+    pr = json.loads(view.stdout)
+    if not isinstance(pr, dict):
+        return None
+    url = pr.get("url")
+    if (
+        pr.get("state") != "OPEN" or pr.get("isCrossRepository") is not False
+        or pr.get("headRefName") != artifact.branch or pr.get("headRefOid") != artifact.commit
+        or pr.get("baseRefName") != base or pr.get("baseRefOid") != base_commit
+        or not isinstance(url, str)
+        or not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", url, re.I | re.ASCII)
+        or (reported_url and reported_url != url)
+    ):
+        return None
+    return url
+
+
+def try_create_pr(
+    artifact: GitArtifact, title: str, body: str, *,
+    approved_target: str | None = None, approved_base: str | None = None,
+) -> dict[str, Any]:
     """Push the fix branch to `origin` and open a PR via `gh`.
 
-    Returns {"status": skipped|created|failed, "url": str|None, "detail": str}.
-    Refuses outright to push anything that is not a `blackbox/fix-*` branch.
+    A successful push is recorded separately, even when PR creation or verification fails.
     """
     branch = artifact.branch
     if not re.fullmatch(r"blackbox/fix-[a-zA-Z0-9_-]+", branch):
         return {"status": "failed", "url": None,
                 "detail": f"refusing to push {branch!r}: only {FIX_BRANCH_PREFIX}* branches may be pushed"}
-    if not _has_origin():
+    if not settings.blackbox_create_pr:
+        return {"status": "disabled", "url": None, "detail": "PR publication disabled"}
+    remotes = _run(["git", "remote"], timeout=15)
+    if remotes.returncode != 0 or "origin" not in remotes.stdout.split():
         return {"status": "skipped", "url": None, "detail": "no `origin` remote configured"}
     if not _gh_ready():
         return {"status": "skipped", "url": None,
                 "detail": "`gh auth status` failed (GitHub CLI missing or not authenticated)"}
 
-    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", artifact.commit):
+    if not _OID.fullmatch(artifact.commit):
         return {"status": "failed", "url": None, "detail": "missing a full verified commit id"}
+    # Verification can take time. Recheck the checkout *after* CLI preflight.
+    target = publication_target()
+    if not target or (approved_target is not None and target != approved_target):
+        return {"status": "skipped", "url": None, "detail": "GitHub origin or base unavailable or changed"}
+    repo, base = target.split(":", 1)
+    head = _local_git("rev-parse", "--verify", "HEAD")
+    if (
+        not head or not _OID.fullmatch(head) or base == branch
+        or (approved_base is not None and head != approved_base)
+    ):
+        return {"status": "skipped", "url": None, "detail": "repair base unavailable or changed"}
     refspec = f"{artifact.commit}:refs/heads/{branch}"
-    push = _run(["git", "push", "origin", refspec], timeout=120)
+    push = _run(
+        ["git", "push", "origin", "--no-follow-tags", "--recurse-submodules=no", refspec], timeout=120,
+    )
     if push.returncode != 0:
-        return {"status": "failed", "url": None, "detail": f"git push failed: {_stderr(push)}"}
+        # Git and gh diagnostics can include credentials. Never copy them into incident evidence.
+        return {"status": "failed", "url": None, "detail": f"git push failed (exit {push.returncode})"}
 
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, prefix="blackbox-pr-") as f:
-        f.write(body)
-        body_file = f.name
     try:
-        pr = _run(
-            ["gh", "pr", "create", "--head", branch, "--title", title, "--body-file", body_file],
-            timeout=90,
-        )
-    finally:
-        Path(body_file).unlink(missing_ok=True)
-
-    if pr.returncode == 0:
-        url = next((ln.strip() for ln in reversed(pr.stdout.splitlines()) if ln.strip()), "")
-        return {"status": "created", "url": url or None,
-                "detail": f"pull request opened for {branch}" if url else "gh reported success but printed no url"}
-
-    # A PR may already exist for this branch (re-run of the same incident id).
-    existing = _run(["gh", "pr", "view", branch, "--json", "url", "-q", ".url"], timeout=60)
-    url = existing.stdout.strip()
-    if existing.returncode == 0 and url:
-        return {"status": "created", "url": url,
-                "detail": f"branch pushed; a pull request already existed for {branch}"}
-    return {"status": "failed", "url": None, "detail": f"gh pr create failed: {_stderr(pr)}"}
+        with tempfile.TemporaryDirectory(prefix="blackbox-pr-") as directory:
+            body_file = Path(directory) / "body.md"
+            body_file.write_text(body, encoding="utf-8")
+            pr = _run([
+                "gh", "pr", "create", "--repo", f"github.com/{repo}", "--base", base,
+                "--head", branch, "--title", title, "--body-file", str(body_file),
+            ], timeout=90)
+        # A rerun can find a PR already open. Confirm it against the same criteria.
+        reported = pr.stdout.strip().splitlines() if pr.returncode == 0 else []
+        url = _confirmed_pr(artifact, repo, base, head, reported[-1] if reported else "")
+    except Exception as exc:
+        return {"status": "failed", "pushed": True, "url": None,
+                "detail": f"Branch pushed. PR could not be confirmed ({type(exc).__name__})."}
+    if not url:
+        return {"status": "failed", "pushed": True, "url": None,
+                "detail": "Branch pushed. No matching open pull request could be confirmed."}
+    return {"status": "created", "pushed": True, "url": url,
+            "detail": f"Branch pushed. Open pull request confirmed for {branch} against {target}."}
 
 
 def publish_repair_pr(state: IncidentState, artifact: GitArtifact) -> dict[str, Any]:
@@ -521,33 +622,62 @@ def publish_repair_pr(state: IncidentState, artifact: GitArtifact) -> dict[str, 
     """
     if not settings.blackbox_create_pr:
         return {
-            "status": "disabled", "url": None, "branch": artifact.branch,
+            "status": "disabled", "url": None, "branch": artifact.branch, "pushed": False,
             "title": "PR publication disabled",
             "detail": "BLACKBOX_CREATE_PR is false — the verified fix stays on the local branch.",
         }
-    title = build_pr_title(state)
+    # A previous attempt may have recorded a PR which is now closed or has a different head.
+    artifact.pr_url = None
+    patch = state.patch
+    if (
+        state.stage not in (IncidentStage.VERIFIED, IncidentStage.WRITEBACK_COMPLETE)
+        or not patch or patch.status != "verified"
+    ):
+        return {
+            "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
+            "title": "PR publication skipped", "detail": "Only verified repairs can be published.",
+        }
+    approved_target = None
+    if state.operator is not None or state.review is not None:
+        review = state.review
+        if (
+            not state.operator or not review or review.decision != "approved"
+            or not review.publish_pr or not (review.publish_target or "").strip() or not patch.base_commit
+            or state.git_artifact != artifact or artifact.branch != f"{FIX_BRANCH_PREFIX}{state.id}"
+        ):
+            return {
+                "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
+                "title": "PR publication skipped",
+                "detail": "This verified artifact and its publication destination need operator approval.",
+            }
+        approved_target = review.publish_target
     try:
+        title = build_pr_title(state)
         body = build_pr_body(state)
     except Exception as e:  # a malformed state must not cost us the verified repair
         return {
             "status": "failed", "url": None, "branch": artifact.branch, "title": "PR body build failed",
-            "detail": f"{type(e).__name__}: {e}", "pr_title": title,
+            "detail": f"Could not render the PR ({type(e).__name__})", "pushed": False,
         }
     try:
-        res = try_create_pr(artifact, title, body)
+        res = try_create_pr(
+            artifact, title, body, approved_target=approved_target, approved_base=patch.base_commit,
+        )
     except Exception as e:  # subprocess timeout / missing binary / anything else
-        res = {"status": "failed", "url": None, "detail": f"{type(e).__name__}: {e}"}
+        res = {"status": "failed", "url": None,
+               "detail": f"Branch push not confirmed ({type(e).__name__}). Check origin before retrying."}
 
     status = res.get("status", "failed")
     url = res.get("url")
     if status == "created" and url:
         artifact.pr_url = url
     evidence_title = {
-        "created": f"Pull request opened: {url}",
+        "created": f"Open pull request confirmed: {url}",
         "skipped": "PR publication skipped",
-    }.get(status, "PR publication failed")
+    }.get(status, "Branch pushed, PR unconfirmed" if res.get("pushed") else "PR publication failed")
     return {
         "status": status, "url": url, "branch": artifact.branch, "title": evidence_title,
+        "pushed": res.get("pushed", False),
         "detail": res.get("detail", ""), "pr_title": title, "body_chars": len(body),
         "body_preview": body[:500],
     }

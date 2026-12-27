@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from . import repair, warehouse
-from .config import REPO_ROOT
+from .config import REPO_ROOT, settings
 from .models import IncidentState, MetricSnapshot, TestFailure, TestReport
 from .verification import repair_passed
 
@@ -24,6 +24,13 @@ _OUTPUTS = ("data/warehouse/blackbox.duckdb", "data/warehouse/metric_snapshot.js
 
 
 def _read_inputs() -> dict[str, bytes]:
+    if (
+        settings.transforms_dir != REPO_ROOT / "pipeline/transforms"
+        or settings.baselines_dir != REPO_ROOT / "pipeline/baselines"
+        or settings.warehouse_path != REPO_ROOT / _OUTPUTS[0]
+        or settings.metric_snapshot_path != REPO_ROOT / _OUTPUTS[1]
+    ):
+        raise ValueError("the demo must investigate and repair the same project fixture")
     # Pipeline files are also the base for the eventual Git commit. A commit
     # containing only the proposed SQL must not rely on an uncommitted helper.
     changed = subprocess.check_output(
@@ -62,7 +69,9 @@ def require_current(state: IncidentState) -> dict[str, bytes]:
     return files
 
 
-def verify_and_install(state: IncidentState) -> tuple[TestReport, MetricSnapshot, bool]:
+def verify_and_install(
+    state: IncidentState, *, install: bool = True
+) -> tuple[TestReport, MetricSnapshot | None, bool]:
     """Test the captured candidate, then copy exactly those outputs on success."""
     patch = state.patch
     if patch is None or not patch.new_content or not state.metric_before:
@@ -84,7 +93,7 @@ def verify_and_install(state: IncidentState) -> tuple[TestReport, MetricSnapshot
         if not build["ok"]:
             failure = TestFailure(name="build", message=build["stderr"][-500:])
             report = TestReport(total=0, passed=0, failed=1, failures=[failure])
-            return report, state.metric_before, False
+            return report, None, False
         report = warehouse.run_invariants(root)
         metric = warehouse.get_metric_snapshot(root)
         if not repair_passed(report, metric) or metric.kpi_day != state.metric_before.kpi_day:
@@ -92,6 +101,8 @@ def verify_and_install(state: IncidentState) -> tuple[TestReport, MetricSnapshot
         if (root / patch.file).read_bytes() != sql:
             raise ValueError("the tested SQL changed during verification")
         require_current(state)
+        if not install:
+            return report, metric, True
         repair.apply_patch(patch, patch.new_content)
         installed = {}
         try:
@@ -100,9 +111,18 @@ def verify_and_install(state: IncidentState) -> tuple[TestReport, MetricSnapshot
                 repair.replace_file(REPO_ROOT / name, data, files[name])
                 installed[name] = data
             repair.require_installed(patch)
-        except Exception:
+        except Exception as exc:
+            errors = []
             for name, data in installed.items():
-                repair.replace_file(REPO_ROOT / name, files[name], data)
-            repair.revert_patch(patch)
+                try:
+                    repair.replace_file(REPO_ROOT / name, files[name], data)
+                except Exception as rollback:
+                    errors.append(f"{name}: {rollback}")
+            try:
+                repair.revert_patch(patch)
+            except Exception as rollback:
+                errors.append(f"{patch.file}: {rollback}")
+            if errors:
+                raise RuntimeError("Incomplete recovery. Review local files. " + " ".join(errors)) from exc
             raise
         return report, metric, True

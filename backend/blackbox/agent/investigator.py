@@ -8,7 +8,7 @@ from typing import Any
 
 from anthropic import Anthropic
 
-from .. import candidate, repair, tracing, warehouse
+from .. import candidate, review, tracing, warehouse
 from ..config import settings
 from ..models import IncidentStage, IncidentState
 from ..store import IncidentStore
@@ -41,7 +41,7 @@ def run_investigation(
     try:
         state.input_revision = candidate.revision()
         state.metric_before = warehouse.get_metric_snapshot()
-        state.tests_before = warehouse.run_invariants()
+        state.tests_before = warehouse.run_invariants(candidate.REPO_ROOT)
         candidate.require_current(state)
     except Exception as e:
         state.error = f"warehouse unavailable: {e}"
@@ -74,12 +74,13 @@ def run_investigation(
 
 
 def run_repair_phase(incident_id: str, store: IncidentStore) -> IncidentState:
-    """Phase 2: operator-authorized repair for an incident with a confirmed root cause."""
+    """Draft one proposal for a named local operator. Execution is a separate decision."""
     state = store.get(incident_id)
     if state is None:
         raise ValueError(f"unknown incident {incident_id}")
-    if state.root_cause is None:
+    if state.root_cause is None or state.stage != IncidentStage.ROOT_CAUSE_CONFIRMED:
         raise ValueError("no confirmed root cause — cannot start repair phase")
+    review.require_diagnosis(state)
 
     executor = ToolExecutor(state, store, allow_repair=True)
     rc = state.root_cause
@@ -87,18 +88,36 @@ def run_repair_phase(incident_id: str, store: IncidentStore) -> IncidentState:
         {
             "role": "user",
             "content": (
-                "REPAIR PHASE AUTHORIZED by operator.\n\n"
+                "DRAFT ONLY. The operator will decide after reading the diff.\n\n"
                 f"Confirmed root cause: {rc.summary}\nAsset: {rc.asset_urn}\nField: {rc.field}\n"
                 f"Detail: {rc.detail}\n\n"
                 f"Evidence already collected (ids): {[e.id for e in state.evidence][-20:]}\n\n"
                 "Read the relevant transformation source, design the minimal principled fix, and use "
-                "propose_repair. The system will rebuild the warehouse and run the full invariant "
-                "suite. Iterate until verification passes, then call finish(...) with the resolution "
-                "report."
+                "propose_repair exactly once. Stop after the proposal. Do not claim it ran."
             ),
         }
     ]
     return _run_loop(state, store, executor, messages, phase="repair")
+
+
+def run_approved_repair(incident_id: str, store: IncidentStore) -> IncidentState:
+    """No model call may intervene between this decision and verification."""
+    state = store.get(incident_id)
+    if not state or not state.review or state.review.decision != "approved":
+        raise ValueError("missing approval")
+    try:
+        outcome = ToolExecutor(state, store, allow_repair=True).verify_proposal()
+        if not outcome["verified"]:
+            raise ValueError("candidate failed verification. The working SQL and warehouse are unchanged")
+        state.final_summary = outcome["message"]
+    except Exception as exc:
+        state.error = str(exc)
+        if state.patch and state.patch.status in ("proposed", "testing"):
+            state.patch.status = "rejected"
+        state.stage = IncidentStage.FAILED
+    store.save(state)
+    _annotate_outcome(state, "verification")
+    return state
 
 
 def _run_loop(
@@ -178,19 +197,19 @@ def _run_loop(
     except Exception as e:
         state.error = f"{type(e).__name__}: {e}"
         state.stage = IncidentStage.FAILED
-        _cleanup_unverified_patch(state)
         store.save(state)
         log({"fatal": state.error})
         return state
 
     allowed = set(TERMINAL_OK)
+    if state.review and state.review.decision == "pending":
+        allowed.add(IncidentStage.REPAIR_GENERATED)
     if not executor.allow_repair:
         # phase 1 with operator pause: a confirmed root cause is a successful stop
         allowed.add(IncidentStage.ROOT_CAUSE_CONFIRMED)
     if state.stage not in allowed and state.stage != IncidentStage.FAILED:
         state.error = state.error or f"{phase} phase ended without reaching a verified terminal state"
         state.stage = IncidentStage.FAILED
-        _cleanup_unverified_patch(state)
     store.save(state)
     _annotate_outcome(state, phase)
     return state
@@ -225,12 +244,3 @@ def _annotate_outcome(state: IncidentState, phase: str) -> None:
         attrs["repair.pr_url"] = state.git_artifact.pr_url
     tracing.annotate(**attrs)
     tracing.shutdown()  # flush before the worker thread exits
-
-
-def _cleanup_unverified_patch(state: IncidentState) -> None:
-    if state.patch and state.patch.status in ("applied", "testing"):
-        try:
-            repair.revert_patch(state.patch)
-            warehouse.rebuild_warehouse()
-        except Exception:
-            pass

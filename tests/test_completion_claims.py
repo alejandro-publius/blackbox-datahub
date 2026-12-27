@@ -128,6 +128,15 @@ def test_verify_repair_still_requires_the_kpi_back_in_range(monkeypatch):
     assert _verified(monkeypatch, report, kpi=KPI_BAD) is False
 
 
+@pytest.mark.parametrize("change", [
+    {"status": "anomalous"}, {"revenue": float("nan")}, {"expected_revenue": float("inf")},
+    {"revenue": 2934939.0}, {"expected_revenue": 0.0}, {"anomaly_ratio": float("nan")},
+])
+def test_reported_ratio_cannot_clear_a_missing_or_inconsistent_kpi(monkeypatch, change):
+    report = InvariantReport(total=32, passed=32, failed=0)
+    assert not _verified(monkeypatch, report, KPI_OK.model_copy(update=change))
+
+
 # ---------------------------------------------------------- resolve_incident
 
 

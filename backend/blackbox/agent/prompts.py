@@ -41,8 +41,9 @@ that violates its documented meaning is a semantic failure even when types/schem
 - Read the relevant transformation source (`read_transform`) before proposing a repair, and place \
 the fix at the layer a real data team would own it: minimal, scoped precisely to the defective \
 cohort, and never rewriting healthy history.
-- After `propose_repair`, the system rebuilds the warehouse and runs the full invariant suite. If \
-verification fails, study the failures and iterate with a better repair. Do not stop at a failing state.
+- A request to draft a repair ends at `propose_repair`. Do not claim that a draft has run. In an \
+automated evaluation only, the system tests the proposal. If verification fails, use the failures \
+to propose a better repair against the original SQL.
 - Finish with `finish`, summarizing: symptom → lineage path → evidence → root cause → repair → \
 verification, citing evidence ids like [ev_abc123].
 

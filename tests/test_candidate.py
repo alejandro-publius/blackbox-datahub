@@ -3,13 +3,20 @@
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from blackbox import candidate, repair, warehouse
+from blackbox import api, candidate, repair, warehouse
+from blackbox.agent import investigator
 from blackbox.config import settings
-from blackbox.models import IncidentState
+from blackbox.datahub import client as datahub
+from blackbox.datahub import writeback
+from blackbox.models import IncidentStage, IncidentState, Writeback
+from blackbox.store import IncidentStore
 from pipeline.generate_sources import generate
 from pipeline.run import build, run_transform
 
@@ -27,6 +34,10 @@ def git(root: Path, *args: str) -> bytes:
 
 @pytest.fixture()
 def fixture(tmp_path, monkeypatch):
+    return new_checkout(tmp_path, monkeypatch)
+
+
+def new_checkout(tmp_path, monkeypatch):
     root = tmp_path / "checkout"
     shutil.copytree(
         candidate.REPO_ROOT / "pipeline", root / "pipeline",
@@ -90,6 +101,38 @@ def test_bad_patch_never_touches_live_warehouse_or_sql(fixture):
     assert not ok and report.failed > 0 and any("historical" in f.name for f in report.failures)
     assert candidate.revision() == state.input_revision
     assert not (fixture / FILE).with_suffix(".sql.orig").exists()
+
+
+def test_broken_candidate_has_no_post_repair_snapshot(fixture):
+    state = proposal(fixture, "missing_input AS amount")
+    report, snapshot, ok = candidate.verify_and_install(state)
+    assert not ok and snapshot is None and report.failures[0].name == "build"
+    assert candidate.revision() == state.input_revision
+    assert not (fixture / FILE).with_suffix(".sql.orig").exists()
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_interrupted_install_restores_owned_files_and_preserves_edits(fixture, monkeypatch, edit):
+    state = proposal(fixture)
+    replace = repair.replace_file
+    original = (fixture / FILE).read_bytes()
+    db_before = settings.warehouse_path.read_bytes()
+    metric_before = settings.metric_snapshot_path.read_bytes()
+
+    def interrupt(path, data, expected):
+        if path == settings.metric_snapshot_path:
+            if edit:
+                (fixture / FILE).write_bytes(b"-- operator edit\n")
+            raise OSError("test write interrupted")
+        replace(path, data, expected)
+
+    monkeypatch.setattr(repair, "replace_file", interrupt)
+    with pytest.raises(RuntimeError if edit else OSError, match="Incomplete recovery" if edit else "interrupted"):
+        candidate.verify_and_install(state)
+    assert settings.warehouse_path.read_bytes() == db_before
+    assert settings.metric_snapshot_path.read_bytes() == metric_before
+    assert (fixture / FILE).read_bytes() == (b"-- operator edit\n" if edit else original)
+    assert (fixture / FILE).with_suffix(".sql.orig").exists() is edit
 
 
 @pytest.mark.parametrize("change", ["csv", "other_sql", "baseline", "metric", "draft", "base"])
@@ -170,3 +213,137 @@ def test_execution_settings_are_locked_after_trusted_imports(tmp_path, monkeypat
     generate("healthy", sources, db)
     build(sources, db)
     assert checks == [(False, True)] * len(run.TRANSFORM_ORDER)
+
+
+def scripted_service(fixture, monkeypatch):
+    """Replace only external services. Also used by the optional browser tests."""
+    store = IncidentStore(fixture / "data/incidents")
+    monkeypatch.setattr(api, "store", store)
+    monkeypatch.setattr(settings, "anthropic_api_key", "offline")
+    monkeypatch.setattr(settings, "blackbox_disable_datahub", False)
+    token = "local-test-" * 4
+    monkeypatch.setattr(settings, "blackbox_operator_token", SecretStr(token))
+    archive = Path(__file__).resolve().parents[1] / (
+        "evals/results/artifacts/run_0007/positive_incident_t1/inc_f8ca59e61c.json"
+    )
+    old = IncidentState.model_validate_json(archive.read_text())
+    graph = next(e.data for e in old.evidence if e.kind == "lineage")
+    monkeypatch.setattr(datahub, "ping", lambda: True)
+    monkeypatch.setattr(datahub, "lineage", lambda *args, **kwargs: graph)
+    monkeypatch.setattr(writeback, "raise_incident", lambda state: Writeback(
+        incident_urn="urn:li:incident:local", status="raised"
+    ))
+    resolved = []
+
+    def record_resolution(state):
+        resolved.append(state.git_artifact.commit)
+        return Writeback(incident_urn="urn:li:incident:local", status="complete")
+
+    monkeypatch.setattr(writeback, "resolve_incident", record_resolution)
+    calls = []
+    original = (fixture / FILE).read_text()
+
+    def model_turn(**kwargs):
+        state = store.latest()
+        steps = [
+            ("datahub_lineage", {"urn": "metric", "direction": "UPSTREAM"}),
+            ("profile_column", {"table": "raw.raw_orders", "column": "amount"}),
+            ("confirm_root_cause", {
+                "asset_urn": next(n.urn for n in old.nodes if n.name == "raw.raw_orders"),
+                "field": "amount", "evidence_ids": [e.id for e in state.evidence],
+                "summary": "Unit mismatch", "detail": "Synthetic test",
+            }),
+            ("finish", {"summary": "Investigated"}),
+            ("read_transform", {"name": "stg_orders"}),
+            ("propose_repair", {
+                "file": FILE, "new_content": original.replace(ORIGINAL, FIX), "reasoning": "Test units"
+            }),
+        ]
+        name, args = steps[len(calls)]
+        calls.append(name)
+        tool = SimpleNamespace(type="tool_use", name=name, input=args, id=f"tool{len(calls)}")
+        return SimpleNamespace(content=[tool], stop_reason="tool_use", usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+
+    monkeypatch.setattr(investigator, "Anthropic", lambda **kw: SimpleNamespace(
+        messages=SimpleNamespace(create=model_turn)
+    ))
+    return SimpleNamespace(store=store, token=token, resolved=resolved, calls=calls, original=original)
+
+
+@pytest.mark.parametrize("failure", [None, "git", "writeback"])
+def test_web_draft_approval_and_reset_on_private_repository(fixture, monkeypatch, failure):
+    """Use the real agent loop and database with scripted model calls and a local DataHub sink."""
+    demo = scripted_service(fixture, monkeypatch)
+    store, token, calls = demo.store, demo.token, demo.calls
+    resolved, original = demo.resolved, demo.original
+    headers = {"Authorization": f"Bearer {demo.token}"}
+
+    def wait_for_writer():
+        assert api._fixture_writer.acquire(timeout=60)
+        api._fixture_writer.release()
+
+    def fail_git(*args):
+        raise RuntimeError("local commit failed")
+
+    def fail_writeback(state):
+        # A restart during the DataHub request must still show the verified commit.
+        recorded = IncidentStore(store.root).get(state.id)
+        assert recorded.git_artifact == state.git_artifact
+        assert recorded.stage == IncidentStage.VERIFIED
+        assert recorded.writeback.incident_urn == "urn:li:incident:local"
+        raise RuntimeError("resolution unavailable")
+
+    if failure == "git":
+        monkeypatch.setattr(repair, "make_git_artifact", fail_git)
+    elif failure == "writeback":
+        monkeypatch.setattr(writeback, "resolve_incident", fail_writeback)
+
+    with TestClient(api.app, headers=headers) as client:
+        created = client.post("/api/incidents", json={"report_text": "Revenue looks high"})
+        assert created.status_code == 200
+        incident_id = created.json()["incident_id"]
+        url = f"/api/incidents/{incident_id}"
+        wait_for_writer()
+        assert store.latest().stage == IncidentStage.ROOT_CAUSE_CONFIRMED, store.latest().error
+        assert store.latest().tests_before.total == 32
+        assert store.latest().tests_before.failed > 0
+        assert client.post(url + "/repair").status_code == 200
+        wait_for_writer()
+        draft = client.get(url).json()
+        assert draft["stage"] == "REPAIR_GENERATED", draft["error"]
+        assert FIX in draft["patch"]["diff"] and draft["review"]["decision"] == "pending"
+        assert not resolved and not draft["tests_after"] and not draft["git_artifact"]
+        assert (fixture / FILE).read_text() == original
+        assert token not in str(draft)
+        assert client.post(url + "/repair").status_code == 409
+        approval = {"fingerprint": draft["review"]["fingerprint"], "approve": True}
+        assert client.post(url + "/decision", json=approval).status_code == 200
+        assert client.post(url + "/decision", json=approval).status_code == 409
+        wait_for_writer()
+        final = client.get(url).json()
+        assert final["review"]["decision"] == "approved" and final["review"]["decided_at"]
+        assert final["tests_after"]["passed"] == 32 and final["metric_after"]["status"] == "ok"
+        assert len(calls) == 6
+        if failure:
+            assert final["stage"] == "VERIFIED"
+            assert final["writeback"]["status"] == "partial"
+            assert final["writeback"]["incident_urn"] == "urn:li:incident:local"
+            assert "incomplete" in final["final_summary"] and not resolved
+            assert (final["git_artifact"] is None) == (failure == "git")
+            expected = "Git did not record" if failure == "git" else "resolution unavailable"
+            assert expected in final["writeback"]["detail"]
+            return
+        assert final["stage"] == "WRITEBACK_COMPLETE", final["error"]
+        assert resolved == [final["git_artifact"]["commit"]]
+        assert git(fixture, "show", f"{resolved[0]}:{FILE}").decode() == draft["patch"]["new_content"]
+
+        # Test the local reset step without calling DataHub.
+        monkeypatch.setattr(api, "_reset_fixture", lambda: {"ok": True})
+        installed = (fixture / FILE).read_text()
+        (fixture / FILE).write_text(installed + "-- local work\n")
+        assert client.post("/api/demo/reset").status_code == 409
+        assert (fixture / FILE).read_text().endswith("-- local work\n")
+        (fixture / FILE).write_text(installed)
+        assert client.post("/api/demo/reset").status_code == 200
+        assert (fixture / FILE).read_text() == original
+        assert git(fixture, "rev-parse", final["git_artifact"]["branch"]).decode().strip() == resolved[0]

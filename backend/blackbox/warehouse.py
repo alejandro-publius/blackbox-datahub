@@ -229,7 +229,7 @@ def _run_pipeline(root: Path, args: list[str], timeout: int) -> subprocess.Compl
     env = {key: os.environ[key] for key in ("PATH", "LANG", "SYSTEMROOT", "TMPDIR") if key in os.environ}
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     return subprocess.run(
-        [sys.executable, "-I", *args], cwd=root, env=env,
+        [sys.executable, "-I", "-B", *args], cwd=root, env=env,
         capture_output=True, text=True, timeout=timeout,
     )
 
@@ -245,7 +245,7 @@ def run_invariants(root: Path = REPO_ROOT) -> TestReport:
     with tempfile.TemporaryDirectory(prefix="blackbox-invariants-") as tmp:
         xml_path = Path(tmp) / "invariants.xml"
         proc = _run_pipeline(
-            root, ["-m", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
+            root, ["-m", "pytest", "-p", "no:cacheprovider", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
             timeout=120,
         )
         try:

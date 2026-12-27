@@ -8,6 +8,7 @@ idempotent and reconnect-safe.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from pathlib import Path
 
@@ -43,6 +44,8 @@ class IncidentStore:
         self._publish(state)
 
     def get(self, incident_id: str) -> IncidentState | None:
+        if not re.fullmatch(r"inc_[A-Za-z0-9_-]{1,100}", incident_id):
+            return None
         with self._lock:
             if incident_id in self._states:
                 return self._states[incident_id]
@@ -70,6 +73,7 @@ class IncidentStore:
             n = len(list(self.root.glob("inc_*.json")))
             for p in self.root.glob("inc_*.json"):
                 p.unlink()
+                p.with_suffix(".transcript.jsonl").unlink(missing_ok=True)
             self._states.clear()
         return n
 
