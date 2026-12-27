@@ -359,6 +359,8 @@ def test_pr_body_invents_nothing_for_a_sparse_incident():
     than plausible-looking numbers."""
     state = IncidentState(report_text="revenue looks wrong")
     body = repair.build_pr_body(state)
+    assert "verified the change" not in body
+    assert "proposed the SQL" not in body
     assert "No confirmed root cause" in body
     assert "No quantitative evidence" in body
     assert "No patch was recorded" in body
@@ -448,12 +450,14 @@ def test_unreadable_git_metadata_suppresses_publication(pr_on, monkeypatch):
 
 @pytest.mark.parametrize("change", [
     "no_review", "pending", "declined", "not_requested", "missing_target", "missing_base", "other_artifact",
-    "unverified_patch", "unverified_run",
+    "unverified_patch", "unverified_run", "unattended", "wrong_day", "missing_tests", "missing_kpi",
 ])
 def test_reviewed_publication_requires_positive_approval(pr_on, monkeypatch, change):
     state = reviewed_state()
     artifact = state.git_artifact
-    if change == "no_review":
+    if change == "unattended":
+        state.review = state.operator = None
+    elif change == "no_review":
         state.review = None
     elif change in ("pending", "declined"):
         state.review.decision = change
@@ -467,6 +471,12 @@ def test_reviewed_publication_requires_positive_approval(pr_on, monkeypatch, cha
         state.patch.status = "testing"
     elif change == "unverified_run":
         state.stage = IncidentStage.REPAIR_TESTING
+    elif change == "wrong_day":
+        state.metric_after.kpi_day = "2026-08-01"
+    elif change == "missing_tests":
+        state.tests_after = None
+    elif change == "missing_kpi":
+        state.metric_after = None
     else:
         artifact = artifact.model_copy(update={"commit": "f" * 40})
     monkeypatch.setattr(repair, "_run", lambda *a, **k: pytest.fail("unapproved target reached Git"))
@@ -560,11 +570,27 @@ def test_push_targets_only_the_fix_branch_ref(pr_on, monkeypatch, stdout):
         assert cmd[cmd.index("--repo") + 1] == "github.com/acme/blackbox"
 
 
+def test_low_level_publication_refuses_missing_approval_before_git(pr_on, monkeypatch):
+    monkeypatch.setattr(repair, "_run", lambda *a, **k: pytest.fail("unapproved publication reached Git"))
+    state = verified_state()
+    assert repair.try_create_pr(state.git_artifact, "title", "body")["status"] == "skipped"
+
+
+def test_pr_description_records_the_operator_role_without_the_secret():
+    state = reviewed_state()
+    state.operator = "private-local-operator"
+    approved = repair.build_pr_body(state)
+    assert "A local operator approved" in approved
+    assert "private-local-operator" not in approved
+    assert "No operator approval" in repair.build_pr_body(verified_state())
+
+
 def test_no_push_without_origin_or_gh_auth(pr_on, monkeypatch):
     # (a) no origin remote -> skipped before any push
     calls: list[list[str]] = []
     monkeypatch.setattr(repair, "_run", fake_runner({"git remote": (0, "upstream\n")}, calls))
-    out = repair.publish_repair_pr(verified_state(), GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat=""))
+    state = reviewed_state()
+    out = repair.publish_repair_pr(state, state.git_artifact)
     assert out["status"] == "skipped" and "origin" in out["detail"]
     assert not [c for c in calls if c[:2] == ["git", "push"]]
 
@@ -574,7 +600,8 @@ def test_no_push_without_origin_or_gh_auth(pr_on, monkeypatch):
         repair, "_run",
         fake_runner({"git remote": (0, "origin\n"), "gh auth status": (1, "")}, calls),
     )
-    out = repair.publish_repair_pr(verified_state(), GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat=""))
+    state = reviewed_state()
+    out = repair.publish_repair_pr(state, state.git_artifact)
     assert out["status"] == "skipped" and "gh auth status" in out["detail"]
     assert not [c for c in calls if c[:2] == ["git", "push"]]
 
@@ -586,7 +613,8 @@ def test_missing_gh_binary_is_treated_as_not_ready(pr_on, monkeypatch):
         return _completed(cmd, stdout="origin\n")
 
     monkeypatch.setattr(repair, "_run", _run)
-    out = repair.publish_repair_pr(verified_state(), GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat=""))
+    state = reviewed_state()
+    out = repair.publish_repair_pr(state, state.git_artifact)
     assert out["status"] == "skipped"
 
 
@@ -608,9 +636,10 @@ def test_missing_gh_binary_is_treated_as_not_ready(pr_on, monkeypatch):
 def test_remote_failures_are_reported_not_raised(pr_on, monkeypatch, responses, expected):
     calls: list[list[str]] = []
     monkeypatch.setattr(repair, "_run", fake_runner({**checkout(), **responses}, calls))
-    artifact = GitArtifact(branch="blackbox/fix-x", commit="a" * 40, diff_stat="")
+    state = reviewed_state()
+    artifact = state.git_artifact
 
-    out = repair.publish_repair_pr(verified_state(), artifact)
+    out = repair.publish_repair_pr(state, artifact)
 
     assert out["status"] == expected
     assert out["pushed"] is (responses["git push"][0] == 0)
@@ -624,7 +653,8 @@ def test_remote_failures_are_reported_not_raised(pr_on, monkeypatch, responses, 
 
 def test_existing_pr_is_reused_instead_of_failing(pr_on, monkeypatch):
     calls: list[list[str]] = []
-    artifact = GitArtifact(branch="blackbox/fix-x", commit="a" * 40, diff_stat="")
+    state = reviewed_state()
+    artifact = state.git_artifact
     monkeypatch.setattr(
         repair, "_run",
         fake_runner(
@@ -632,7 +662,7 @@ def test_existing_pr_is_reused_instead_of_failing(pr_on, monkeypatch):
             calls,
         ),
     )
-    out = repair.publish_repair_pr(verified_state(), artifact)
+    out = repair.publish_repair_pr(state, artifact)
     assert out["status"] == "created"
     assert artifact.pr_url == PR_URL
 
@@ -702,9 +732,10 @@ def test_any_exception_in_the_publish_path_is_swallowed(pr_on, monkeypatch):
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(repair, "_run", _explode)
-    artifact = GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat="")
+    state = reviewed_state()
+    artifact = state.git_artifact
 
-    out = repair.publish_repair_pr(verified_state(), artifact)  # must not raise
+    out = repair.publish_repair_pr(state, artifact)  # must not raise
 
     assert out["status"] == "failed"
     assert artifact.pr_url is None
@@ -716,9 +747,10 @@ def test_a_broken_pr_body_does_not_break_publication_reporting(pr_on, monkeypatc
         repair, "build_pr_body", lambda state: (_ for _ in ()).throw(ValueError("bad state"))
     )
     monkeypatch.setattr(repair, "_run", lambda cmd, timeout=60: pytest.fail("must not shell out"))
-    artifact = GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat="")
+    state = reviewed_state()
+    artifact = state.git_artifact
 
-    out = repair.publish_repair_pr(verified_state(), artifact)
+    out = repair.publish_repair_pr(state, artifact)
 
     assert out["status"] == "failed"
     assert "ValueError" in out["detail"]
@@ -766,8 +798,8 @@ def test_verified_repair_survives_a_failing_pr_publication(pr_on, monkeypatch, s
     state.git_artifact = None
     _stub_verified_repair(monkeypatch, state)
     monkeypatch.setattr(
-        repair, "_run",
-        lambda cmd, timeout=60: (_ for _ in ()).throw(OSError("network is unreachable")),
+        repair, "publish_repair_pr",
+        lambda *a: (_ for _ in ()).throw(OSError("network is unreachable")),
     )
 
     out = _executor(state, store).t_propose_repair(

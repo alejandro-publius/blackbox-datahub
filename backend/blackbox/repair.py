@@ -342,6 +342,16 @@ def _quantitative_block(ev) -> str | None:
     return None
 
 
+def _verified_run(state: IncidentState) -> bool:
+    return bool(
+        state.stage in (IncidentStage.VERIFIED, IncidentStage.WRITEBACK_COMPLETE)
+        and state.patch and state.patch.status == "verified"
+        and state.metric_before and state.metric_after
+        and state.metric_before.kpi_day == state.metric_after.kpi_day
+        and repair_passed(state.tests_after, state.metric_after)
+    )
+
+
 def build_pr_body(state: IncidentState) -> str:
     """Render the PR description as a genuine review artifact.
 
@@ -354,17 +364,25 @@ def build_pr_body(state: IncidentState) -> str:
     parts: list[str] = []
 
     # 1 — disclosure -------------------------------------------------------
+    approval = (
+        "A local operator approved this draft for verification and GitHub publication."
+        if state.operator and state.review and state.review.decision == "approved"
+        and state.review.publish_pr and state.review.publish_target
+        else "No operator approval for GitHub publication is recorded."
+    )
+    proposal = (
+        "**BlackBox, an autonomous agent, proposed the SQL.**"
+        if state.patch else "No SQL proposal is recorded."
+    )
+    verification = (
+        "The local pipeline rebuilt the warehouse and verified the change."
+        if _verified_run(state) else "The record lacks a complete passing verification."
+    )
     parts.append(
-        "## Autonomous repair — disclosure\n\n"
-        "**BlackBox, an autonomous agent, generated _and_ verified this repair.** No human "
-        "wrote the diff below, and no human ran the verification; the agent investigated the "
-        "incident, proposed the patch, rebuilt the warehouse and re-ran the full invariant "
-        "suite before opening this PR.\n\n"
-        "**The scenario is a deterministic synthetic demo fixture** (`pipeline/`, seeded and "
-        "pinned so every run is byte-identical). The business data is fabricated on purpose; "
-        "the execution is not — every number below is real output of real tooling (DuckDB, "
-        "DataHub GraphQL, pytest, difflib, git). Review it as you would any machine-authored "
-        "change: the diff is the contract."
+        "## Repair authorship and review\n\n"
+        f"{proposal} {approval} {verification}\n\n"
+        "This is a deterministic synthetic demo fixture. Review the evidence, SQL and test results "
+        "below. Passing the named invariants cannot establish that the rule works on unseen orders."
     )
 
     # 2 — root cause -------------------------------------------------------
@@ -563,6 +581,8 @@ def try_create_pr(
                 "detail": f"refusing to push {branch!r}: only {FIX_BRANCH_PREFIX}* branches may be pushed"}
     if not settings.blackbox_create_pr:
         return {"status": "disabled", "url": None, "detail": "PR publication disabled"}
+    if not approved_target or not approved_base:
+        return {"status": "skipped", "url": None, "detail": "No approved publication target and base"}
     remotes = _run(["git", "remote"], timeout=15)
     if remotes.returncode != 0 or "origin" not in remotes.stdout.split():
         return {"status": "skipped", "url": None, "detail": "no `origin` remote configured"}
@@ -574,13 +594,13 @@ def try_create_pr(
         return {"status": "failed", "url": None, "detail": "missing a full verified commit id"}
     # Verification can take time. Recheck the checkout *after* CLI preflight.
     target = publication_target()
-    if not target or (approved_target is not None and target != approved_target):
+    if target != approved_target:
         return {"status": "skipped", "url": None, "detail": "GitHub origin or base unavailable or changed"}
     repo, base = target.split(":", 1)
     head = _local_git("rev-parse", "--verify", "HEAD")
     if (
         not head or not _OID.fullmatch(head) or base == branch
-        or (approved_base is not None and head != approved_base)
+        or head != approved_base
     ):
         return {"status": "skipped", "url": None, "detail": "repair base unavailable or changed"}
     refspec = f"{artifact.commit}:refs/heads/{branch}"
@@ -628,28 +648,23 @@ def publish_repair_pr(state: IncidentState, artifact: GitArtifact) -> dict[str, 
     # A previous attempt may have recorded a PR which is now closed or has a different head.
     artifact.pr_url = None
     patch = state.patch
-    if (
-        state.stage not in (IncidentStage.VERIFIED, IncidentStage.WRITEBACK_COMPLETE)
-        or not patch or patch.status != "verified"
-    ):
+    if not patch or not _verified_run(state):
         return {
             "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
             "title": "PR publication skipped", "detail": "Only verified repairs can be published.",
         }
-    approved_target = None
-    if state.operator is not None or state.review is not None:
-        review = state.review
-        if (
-            not state.operator or not review or review.decision != "approved"
-            or not review.publish_pr or not (review.publish_target or "").strip() or not patch.base_commit
-            or state.git_artifact != artifact or artifact.branch != f"{FIX_BRANCH_PREFIX}{state.id}"
-        ):
-            return {
-                "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
-                "title": "PR publication skipped",
-                "detail": "This verified artifact and its publication destination need operator approval.",
-            }
-        approved_target = review.publish_target
+    review = state.review
+    if (
+        not state.operator or not review or review.decision != "approved"
+        or not review.publish_pr or not (review.publish_target or "").strip() or not patch.base_commit
+        or state.git_artifact != artifact or artifact.branch != f"{FIX_BRANCH_PREFIX}{state.id}"
+    ):
+        return {
+            "status": "skipped", "url": None, "branch": artifact.branch, "pushed": False,
+            "title": "PR publication skipped",
+            "detail": "This verified artifact and its publication destination need operator approval.",
+        }
+    approved_target = review.publish_target
     try:
         title = build_pr_title(state)
         body = build_pr_body(state)
