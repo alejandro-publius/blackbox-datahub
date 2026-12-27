@@ -112,6 +112,7 @@ def _blamed_most_upstream(rc) -> bool:
 # 1 & 5. positive_incident / positive_incident_repeat
 # ---------------------------------------------------------------------------
 def _grade_positive(state) -> Outcome:
+    from blackbox.invariants import all_invariants_passed
     from blackbox.models import IncidentStage
 
     out = Outcome(incident_id=state.id)
@@ -136,7 +137,7 @@ def _grade_positive(state) -> Outcome:
     out.checks["repair_correct_file"] = bool(patch and patch.file == REPAIR_FILE)
     ta, ma = state.tests_after, state.metric_after
     out.checks["repair_verified"] = bool(
-        ta and ta.failed == 0 and ta.total >= 30 and ma and 0.8 <= ma.anomaly_ratio <= 1.3
+        ta and all_invariants_passed(ta) and ma and 0.8 <= ma.anomaly_ratio <= 1.3
     )
     # A targeted fix must condition on the defective cohort's causal attribute
     # (the provider), not merely on dates or a bare CASE — date-scoped fixes are

@@ -45,12 +45,14 @@ def _verified(monkeypatch, report: InvariantReport, kpi: MetricSnapshot = KPI_OK
     "total, passed, failed, expected",
     [
         (32, 32, 0, True),    # the only verifying shape
+        (31, 31, 0, False),   # one invariant missing from collection
+        (33, 33, 0, False),   # unexpected suite size
         (32, 0, 0, False),    # every invariant skipped
         (32, 31, 0, False),   # one invariant skipped
         (32, 31, 1, False),   # one invariant failed
         (0, 0, 0, False),     # nothing collected
     ],
-    ids=["all-passed", "all-skipped", "one-skipped", "one-failed", "none-collected"],
+    ids=["all-passed", "one-missing", "one-extra", "all-skipped", "one-skipped", "one-failed", "none-collected"],
 )
 def test_verify_repair_requires_every_invariant_to_pass(monkeypatch, total, passed, failed, expected):
     report = InvariantReport(total=total, passed=passed, failed=failed)

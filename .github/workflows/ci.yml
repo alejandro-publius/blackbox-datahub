@@ -123,19 +123,7 @@ jobs:
       # above makes it `-qq` and pytest prints no "32 passed" summary to grep —
       # the junit report is the reliable source.)
       - name: The suite must be exactly 32/32
-        run: |
-          uv run --frozen python - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-
-          root = ET.parse("invariants.xml").getroot()
-          suite = root if root.tag == "testsuite" else root.find("testsuite")
-          total = int(suite.get("tests", 0))
-          bad = int(suite.get("failures", 0)) + int(suite.get("errors", 0))
-          skipped = int(suite.get("skipped", 0))
-          print(f"{total - bad - skipped}/{total} invariants passed ({skipped} skipped)")
-          if (total, bad, skipped) != (32, 0, 0):
-              sys.exit("::error::the healthy fixture must be exactly 32/32 with nothing skipped")
-          PY
+        run: uv run --frozen python scripts/check_invariants.py invariants.xml
 
   frontend:
     name: frontend lint + build
