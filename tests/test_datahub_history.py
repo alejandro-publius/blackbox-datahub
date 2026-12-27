@@ -265,6 +265,44 @@ def test_an_edited_note_is_neither_overwritten_nor_silently_scrubbed(graph):
     assert reset.contamination_report() == ["sales"]
 
 
+@pytest.mark.parametrize("edited", [False, True])
+def test_dashboard_reset_preserves_human_metadata_through_the_last_step(graph, tmp_path, monkeypatch, edited):
+    from fastapi.testclient import TestClient
+    from pydantic import SecretStr
+
+    from blackbox import api, repair
+    from blackbox.datahub import ingest
+    from blackbox.store import IncidentStore
+
+    original = graph.description
+    incident = state()
+    assert writeback.resolve_incident(incident).status == "complete"
+    if edited:
+        graph.description = graph.description.replace("patched", "manually corrected")
+    suffix = "\n\nUpdated by the on-call engineer.  "
+    graph.description += suffix
+    before = graph.description
+
+    # Simulate the side effect of seeding all aspects from the demo catalog.
+    def overwrite():
+        graph.description = "Original seed description"
+        graph.tags.clear()
+
+    token = "offline-only-" * 3
+    monkeypatch.setattr(settings, "blackbox_operator_token", SecretStr(token))
+    monkeypatch.setattr(api, "store", IncidentStore(tmp_path))
+    api.store.save(incident)
+    monkeypatch.setattr(repair, "restore_demo_transform", lambda store: None)
+    monkeypatch.setattr(api.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(ingest, "ingest", overwrite)
+    with TestClient(api.app) as http:
+        response = http.post("/api/demo/reset", headers={"Authorization": f"Bearer {token}"})
+    assert graph.description == (before if edited else original + suffix)
+    assert graph.tags == {OTHER_TAG}
+    assert response.status_code == (503 if edited else 200)
+    assert bool(api.store.get(incident.id)) is edited
+
+
 def test_reset_only_closes_matching_demo_incidents_including_legacy_format(graph):
     writeback.raise_incident(state())
     own = graph.incidents[INCIDENT]

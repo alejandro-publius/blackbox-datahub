@@ -214,7 +214,7 @@ def main() -> int:
         print("ACT 6 — reset returns to broken state")
         if input(
             "Rebuild the fixture, clear local records, close active DataHub demo incidents, "
-            "remove demo notes and tags, and re-ingest metadata? Type reset to proceed: "
+            "and remove generated demo notes and tags? Type reset to proceed: "
         ) != "reset":
             print("Keeping the verified local fixture.")
             return 0 if not failures else 1

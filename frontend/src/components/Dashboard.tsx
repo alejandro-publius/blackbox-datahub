@@ -43,7 +43,7 @@ import {
   type MetricSnapshot,
 } from "@/lib/types";
 
-type ConnectionState = "loading" | "online" | "offline";
+type ConnectionState = "loading" | "online" | "offline" | "partial-reset";
 
 type PreviewState = "intake" | "investigating" | "rootcause" | "resolved";
 
@@ -113,6 +113,17 @@ export function Dashboard() {
       getMetricsSnapshot(),
       getLineageGraph(),
     ]);
+    if ([metricsResult, graphResult].some(
+      (item) => item.status === "rejected" && item.reason instanceof ApiError && item.reason.partialReset,
+    )) {
+      // The previous repair and its healthy snapshot belong to the old
+      // fixture. Do not resume them, even after a tab or API restart.
+      setIncidentId(null);
+      setMetrics(null);
+      setGraph(null);
+      setConnection("partial-reset");
+      return;
+    }
     const anyOk =
       metricsResult.status === "fulfilled" ||
       graphResult.status === "fulfilled";
@@ -264,8 +275,7 @@ export function Dashboard() {
     if (preview) return;
     if (!window.confirm(
       "Rebuild the demo and clear local incident records? This also closes active BlackBox demo " +
-      "incidents in DataHub, removes generated notes and tags, and re-ingests demo metadata. " +
-      "Git branches will stay intact.",
+      "incidents in DataHub and removes generated notes and tags. Git branches will stay intact.",
     )) return;
     setResetting(true);
     setActionError(null);
@@ -293,6 +303,7 @@ export function Dashboard() {
   /* ---------------- render ---------------- */
 
   const offline = !preview && connection === "offline";
+  const partialReset = !preview && connection === "partial-reset";
   const loading = !preview && connection === "loading";
   const showAnomalyBanner =
     !incident && displayedMetrics?.status === "anomalous" && !offline && !loading;
@@ -301,7 +312,7 @@ export function Dashboard() {
     <div className="flex h-dvh flex-col overflow-hidden bg-zinc-950">
       <TopBar
         stage={stage}
-        onInvestigate={handleInvestigate}
+        onInvestigate={partialReset ? undefined : handleInvestigate}
         onRepair={handleRepair}
         repairing={repairing}
         onResetDemo={handleResetDemo}
@@ -310,7 +321,17 @@ export function Dashboard() {
         onShowOverlay={() => setOverlayDismissed(false)}
       />
 
-      {offline ? (
+      {partialReset ? (
+        <main className="flex flex-1 items-center justify-center p-6">
+          <div role="alert" className="max-w-md rounded-xl border border-amber-400/40 bg-zinc-900 p-6">
+            <h2 className="text-lg font-semibold text-amber-400">Demo reset incomplete</h2>
+            <p className="mt-2 text-sm leading-relaxed text-zinc-300">
+              The previous results may no longer match the demo. Check the local files and
+              DataHub for unfinished cleanup or edited notes. Then retry Reset Demo.
+            </p>
+          </div>
+        </main>
+      ) : offline ? (
         <BackendOffline
           onRetry={() => {
             setConnection("loading");

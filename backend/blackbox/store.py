@@ -20,6 +20,9 @@ class IncidentStore:
     def __init__(self, root: Path | None = None):
         self.root = root or settings.incidents_dir
         self.root.mkdir(parents=True, exist_ok=True)
+        # Kept apart from incident documents so an interrupted dashboard
+        # reset remains visible across restarts, even during ledger cleanup.
+        self.reset_marker = self.root / ".web-reset-pending"
         self._states: dict[str, IncidentState] = {}
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         self._lock = threading.Lock()

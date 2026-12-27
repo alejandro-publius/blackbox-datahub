@@ -180,6 +180,10 @@ def test_partial_reset_retains_records_and_marks_stale_ui(client, draft, monkeyp
     from blackbox.datahub import ingest, reset
 
     calls = []
+    verified = IncidentState(report_text="previous repair", operator="local-operator",
+                             stage=IncidentStage.VERIFIED)
+    api.store.save(verified)
+    assert all(row["resumable"] for row in client.get("/api/incidents").json())
 
     def rebuild(command, **kwargs):
         calls.append(command)
@@ -189,21 +193,52 @@ def test_partial_reset_retains_records_and_marks_stale_ui(client, draft, monkeyp
             raise subprocess.CalledProcessError(1, command, stderr="sensitive diagnostics")
         return subprocess.CompletedProcess(command, 0)
 
-    def sync():
+    def scrub():
         if fault == "datahub":
             raise RuntimeError("sensitive diagnostics")
+        return {}
 
     monkeypatch.setattr(repair, "restore_demo_transform", lambda store: None)
     monkeypatch.setattr(api.subprocess, "run", rebuild)
-    monkeypatch.setattr(reset, "reset_blackbox_state", lambda: {})
-    monkeypatch.setattr(ingest, "ingest", sync)
+    monkeypatch.setattr(reset, "reset_blackbox_state", scrub)
+    monkeypatch.setattr(ingest, "ingest", lambda: pytest.fail("reset must not upsert dataset metadata"))
     monkeypatch.setattr(reset, "contamination_report", lambda: ["stale"])
     response = client.post("/api/demo/reset", headers=AUTH)
     assert response.status_code == (500 if fault in ("timeout", "failed_build") else 503)
     assert response.headers["X-BlackBox-Reset"] == "partial"
     assert "sensitive diagnostics" not in response.text
     assert len(calls) == (1 if fault == "timeout" else 2)
-    assert IncidentStore(api.store.root).get(draft.id) is not None
+    # The new fixture can have the same bytes as the one used to request
+    # this draft. Even after a restart it must not inherit the old approval.
+    monkeypatch.setattr(api, "store", IncidentStore(api.store.root))
+    assert api.store.get(draft.id).review.decision == "pending"
+    assert client.get(f"/api/incidents/{verified.id}").json()["stage"] == "VERIFIED"
+    assert not any(row["resumable"] for row in client.get("/api/incidents").json())
+    for url in ("/api/metrics/snapshot", "/api/lineage/graph"):
+        response = client.get(url)
+        assert response.status_code == 503 and response.headers["X-BlackBox-Reset"] == "partial"
+    assert decision(client, draft).status_code == 503
+    assert client.post("/api/incidents", json={"report_text": "investigate"}, headers=AUTH).status_code == 503
+    assert api.store.get(draft.id).review.decision == "pending"
+
+    # Retrying through the same endpoint restores access after cleanup.
+    monkeypatch.setattr(api.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(reset, "reset_blackbox_state", lambda: {})
+    monkeypatch.setattr(reset, "contamination_report", lambda: [])
+    assert client.post("/api/demo/reset", headers=AUTH).status_code == 200
+    assert client.get("/api/incidents").json() == []
+    assert decision(client, draft).status_code == 404
+
+
+def test_refusing_unknown_edits_does_not_retire_a_review(client, draft, monkeypatch):
+    def refused(store):
+        raise ValueError("preserve edits")
+
+    monkeypatch.setattr(repair, "restore_demo_transform", refused)
+    response = client.post("/api/demo/reset", headers=AUTH)
+    assert response.status_code == 409 and "X-BlackBox-Reset" not in response.headers
+    assert client.get("/api/incidents").json()[0]["resumable"]
+    assert decision(client, draft, approve=False).status_code == 200
 
 
 @pytest.mark.parametrize("args, expected", [

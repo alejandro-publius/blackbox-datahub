@@ -45,12 +45,14 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health() -> dict:
-    warehouse_ready = settings.warehouse_path.exists() and settings.metric_snapshot_path.exists()
+    reset_pending = store.reset_marker.exists()
+    warehouse_ready = not reset_pending and settings.warehouse_path.exists() and settings.metric_snapshot_path.exists()
     from .datahub import client as dh
 
     return {
         "status": "ok",
         "warehouse_ready": warehouse_ready,
+        "reset_pending": reset_pending,
         "datahub_connected": dh.ping(),
         "anthropic_configured": bool(settings.anthropic_api_key),
     }
@@ -59,8 +61,17 @@ def health() -> dict:
 # ------------------------------------------------------------------ metrics
 
 
+def _require_ready_fixture() -> None:
+    if store.reset_marker.exists():
+        raise HTTPException(
+            503, "Demo reset incomplete. Check the local files and DataHub, then retry Reset Demo.",
+            headers={"X-BlackBox-Reset": "partial"},
+        )
+
+
 @app.get("/api/metrics/snapshot")
 def metrics_snapshot() -> dict:
+    _require_ready_fixture()
     try:
         return warehouse.get_metric_snapshot().model_dump()
     except FileNotFoundError:
@@ -73,6 +84,7 @@ def metrics_snapshot() -> dict:
 @app.get("/api/lineage/graph")
 def lineage_graph() -> dict:
     """The real pipeline graph as DataHub knows it (upstream of the KPI)."""
+    _require_ready_fixture()
     from .datahub import client as dh
     from .datahub.ingest import dataset_urn
 
@@ -127,7 +139,7 @@ _active_incident: str | None = None
 
 
 @contextmanager
-def fixture_writer():
+def fixture_writer(*, resetting: bool = False):
     """Serialize mutations across the single demo fixture, including worker lifetime."""
     if not _fixture_writer.acquire(blocking=False):
         raise HTTPException(409, "Another operation is using the demo. Wait until it finishes")
@@ -162,6 +174,8 @@ def fixture_writer():
             raise HTTPException(503, state.error) from exc
 
     try:
+        if not resetting:
+            _require_ready_fixture()
         yield launch
     finally:
         if not started:
@@ -212,6 +226,7 @@ def create_incident(body: ReportIn, operator: str = Depends(require_operator)) -
 @app.get("/api/incidents")
 def list_incidents() -> list[dict]:
     out = []
+    ready = not store.reset_marker.exists()
     for iid in store.list_ids():
         s = store.get(iid)
         if s:
@@ -225,7 +240,7 @@ def list_incidents() -> list[dict]:
             )
             out.append({
                 "id": s.id, "stage": s.stage, "report_text": s.report_text, "created_at": s.created_at,
-                "resumable": s.operator == "local-operator" and (waiting or s.id == _active_incident),
+                "resumable": ready and s.operator == "local-operator" and (waiting or s.id == _active_incident),
             })
     return sorted(out, key=lambda x: x["created_at"], reverse=True)
 
@@ -295,20 +310,33 @@ async def incident_events(incident_id: str) -> EventSourceResponse:
 @app.post("/api/demo/reset", dependencies=[Depends(require_operator)])
 def demo_reset() -> dict:
     """Reset the demo without overwriting edits or dropping Git history."""
-    with fixture_writer():
+    with fixture_writer(resetting=True):
         if settings.blackbox_disable_datahub:
             raise HTTPException(503, "Enable DataHub before resetting the web demo")
+        # Rebuilding the same synthetic data may reproduce a previous input
+        # revision. A digest alone cannot distinguish successive demo runs.
+        # Record the boundary before changing any file. Keep it on failure.
+        pending = store.reset_marker.exists()
         try:
-            repair.restore_demo_transform(store)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        return _reset_fixture()
+            store.reset_marker.touch()
+            try:
+                repair.restore_demo_transform(store)
+            except ValueError as exc:
+                # Unrecognized edits are rejected before the first write.
+                if not pending:
+                    store.reset_marker.unlink()
+                raise HTTPException(409, str(exc)) from exc
+            result = _reset_fixture()
+            store.reset_marker.unlink()
+            return result
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(
+                500, "Demo reset interrupted. Inspect the local files before retrying.",
+                headers={"X-BlackBox-Reset": "partial"},
+            ) from exc
 
 
-def _reset_fixture() -> dict:
-    steps: list[str] = []
-    steps.append("transforms restored")
-    # 2. regenerate incident-mode sources + rebuild warehouse
+def _rebuild_incident_data() -> None:
     for cmd in (
         ["uv", "run", "--frozen", "python", "pipeline/generate_sources.py", "--mode", "incident"],
         ["uv", "run", "--frozen", "python", "pipeline/run.py"],
@@ -322,19 +350,22 @@ def _reset_fixture() -> dict:
                 500, f"Fixture reset interrupted ({type(exc).__name__}). Check the local files before retrying.",
                 headers={"X-BlackBox-Reset": "partial"},
             ) from exc
-    steps.append("incident data regenerated + warehouse rebuilt")
-    # Keep local fix branches. Only report a complete reset if metadata was refreshed.
+
+
+def _reset_fixture() -> dict:
+    _rebuild_incident_data()
+    steps = ["transforms restored", "incident data regenerated + warehouse rebuilt"]
+    # Repair never replaces the catalog. Only initial setup may seed it.
+    # Re-ingestion here could overwrite an operator's edits and erase the
+    # very history that the contamination check needs to see.
     try:
         from .datahub.reset import contamination_report, reset_blackbox_state
 
         scrub = reset_blackbox_state()
         steps.append(f"DataHub scrubbed: {scrub}")
-        from .datahub import ingest as dh_ingest
-
-        dh_ingest.ingest()
         if contamination_report():
             raise RuntimeError("BlackBox history remains on a dataset")
-        steps.append("DataHub metadata re-synced")
+        steps.append("DataHub checked for remaining demo notes")
     except Exception as e:
         raise HTTPException(
             503, f"Fixture rebuilt but DataHub reset failed ({type(e).__name__}). "

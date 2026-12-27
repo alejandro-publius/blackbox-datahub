@@ -73,7 +73,7 @@ Run `make demo-run` and open <http://127.0.0.1:3000>. Choose **Investigate Incid
 - Starting the investigation can create a DataHub incident. Approval governs the SQL repair. A passing repair modifies the local demo files, creates a local branch and requests resolution in DataHub. Publishing to GitHub is a separate opt-in described in the [review guide](docs/OPERATOR_REVIEW.md).
 - The HTTP API assumes one process and a trusted local workstation. Reads and event streams are unauthenticated. Keep both services on loopback. Protect incident JSON and transcripts, which may contain query results or model outputs.
 - `uv run --frozen python scripts/vertical_slice.py` offers terminal review. `--unattended` explicitly permits local repair and DataHub updates without review and requires publication off. Run one workflow per checkout at a time.
-- The dashboard reset also changes DataHub metadata and clears local incident records. `make demo-reset` resets local demo files and incident records only. Both keep existing Git branches and refuse unrecognized SQL edits.
+- Dashboard reset removes generated DataHub notes and tags, closes matching active demo incidents and clears local incident records. Catalog seeding is a separate setup step that can overwrite editable metadata. Use a dedicated demo catalog. An interrupted dashboard reset keeps previous records read-only until a successful retry. `make demo-reset` resets local demo files and incident records only. Both keep existing Git branches and refuse unrecognized SQL edits.
 
 ## Architecture
 
@@ -100,7 +100,7 @@ flowchart LR
 
 ### How DataHub is used
 
-The default install uses the MCP server and a GraphQL fallback. Both read one graph. Each item records its transport. Column lineage comes from graph aspects. For writes, the application verifies what the next read returned. Other writers can still change the record afterward.
+The default install uses the MCP server and a GraphQL fallback. Both read one graph. Each item records its transport. Column lineage comes from graph aspects. When creating an incident, the app checks the returned incident ID. During resolution it reads back the status, note and tag. Other writers can still change the record afterward.
 
 | Integration | Role |
 |---|---|
