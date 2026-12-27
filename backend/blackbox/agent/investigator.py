@@ -12,6 +12,7 @@ from .. import repair, tracing, warehouse
 from ..config import settings
 from ..models import IncidentStage, IncidentState
 from ..store import IncidentStore
+from ..verification import invariants_passed
 from .prompts import SYSTEM_PROMPT
 from .tools import TOOL_SCHEMAS, ToolExecutor
 
@@ -209,7 +210,7 @@ def _annotate_outcome(state: IncidentState, phase: str) -> None:
     if state.tests_after is not None:
         t = state.tests_after
         attrs["verification.invariants"] = f"{t.passed}/{t.total}"
-        attrs["verification.all_passed"] = t.failed == 0
+        attrs["verification.all_passed"] = invariants_passed(t)
     if state.metric_after is not None:
         attrs["verification.kpi_anomaly_ratio"] = round(state.metric_after.anomaly_ratio, 4)
     if state.metric_before is not None:

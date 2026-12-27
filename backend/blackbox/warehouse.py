@@ -197,29 +197,45 @@ def rebuild_warehouse() -> dict[str, Any]:
 
 def run_invariants() -> TestReport:
     """Run the pipeline invariant suite; parse structured results from junit xml."""
-    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as f:
-        xml_path = f.name
-    proc = subprocess.run(
-        ["uv", "run", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    try:
-        root = ET.parse(xml_path).getroot()
-    except ET.ParseError:
-        return TestReport(
-            total=0, passed=0, failed=1,
-            failures=[TestFailure(name="pytest", message=proc.stderr[-800:] or "junit parse error")],
+    with tempfile.TemporaryDirectory(prefix="blackbox-invariants-") as tmp:
+        xml_path = Path(tmp) / "invariants.xml"
+        proc = subprocess.run(
+            ["uv", "run", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=600,
         )
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    total = int(suite.get("tests", 0))
-    errors = int(suite.get("errors", 0))
-    failed = int(suite.get("failures", 0)) + errors
-    skipped = int(suite.get("skipped", 0))
+        try:
+            return _invariant_report(ET.parse(xml_path).getroot(), proc.returncode)
+        except (OSError, ET.ParseError, ValueError, KeyError) as exc:
+            return TestReport(
+                total=0, passed=0, failed=1,
+                failures=[TestFailure(name="pytest", message=f"{exc}: {proc.stderr[-500:]}")],
+            )
+
+
+def _invariant_report(root: ET.Element, returncode: int) -> TestReport:
+    """Check the pytest exit code and individual cases against its single summary."""
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    if len(suites) != 1:
+        raise ValueError("expected a single pytest suite")
+    suite = suites[0]
+    cases = suite.findall("testcase")
+    total = int(suite.attrib["tests"])
+    names = {(case.get("classname"), case.attrib["name"]) for case in cases}
+    if not total or total != len(cases) or total != len(names):
+        raise ValueError("missing or duplicate invariant results")
+    counts = {}
+    for outcome, attr in (("failure", "failures"), ("error", "errors"), ("skipped", "skipped")):
+        counts[attr] = sum(case.find(outcome) is not None for case in cases)
+        if counts[attr] != int(suite.attrib[attr]):
+            raise ValueError(f"inconsistent pytest {attr} count")
+    failed = counts["failures"] + counts["errors"]
+    if returncode != (1 if failed else 0):
+        raise ValueError(f"pytest exit code {returncode} inconsistent with report")
     failures = []
-    for case in suite.iter("testcase"):
+    for case in cases:
         for bad in list(case.iter("failure")) + list(case.iter("error")):
             failures.append(
                 TestFailure(
@@ -227,7 +243,7 @@ def run_invariants() -> TestReport:
                     message=(bad.get("message") or "")[:400],
                 )
             )
-    return TestReport(total=total, passed=total - failed - skipped, failed=failed, failures=failures)
+    return TestReport(total=total, passed=total - failed - counts["skipped"], failed=failed, failures=failures)
 
 
 # -- helpers ------------------------------------------------------------------

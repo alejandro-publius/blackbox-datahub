@@ -59,10 +59,11 @@ print(int(s.get("tests",0)),
       int(s.get("skipped",0)))
 PY
 )"
-  if [ "$bad" = "0" ] && [ "$skipped" = "0" ] && [ "$total" -gt 0 ]; then
+  expected=$(uv run python -c 'from blackbox.verification import EXPECTED_INVARIANTS; print(EXPECTED_INVARIANTS)')
+  if [ "$bad" = "0" ] && [ "$skipped" = "0" ] && [ "$total" = "$expected" ]; then
     step "healthy pipeline:" "$total/$total" PASS
   else
-    step "healthy pipeline:" "$((total-bad-skipped))/$total ($bad failing, $skipped skipped)" FAIL
+    step "healthy pipeline:" "$((total-bad-skipped))/$expected required ($total collected, $bad failing, $skipped skipped)" FAIL
   fi
 else
   step "healthy pipeline:" "suite did not run clean" FAIL

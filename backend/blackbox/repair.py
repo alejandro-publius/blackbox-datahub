@@ -20,6 +20,7 @@ from typing import Any
 from .config import REPO_ROOT, settings
 from .models import GitArtifact, IncidentState, MetricSnapshot, ProposedPatch, TestReport
 from . import warehouse
+from .verification import repair_passed
 
 
 def _resolve_transform(file_rel: str) -> Path:
@@ -93,9 +94,7 @@ def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
         return report, snapshot, False
     report = warehouse.run_invariants()
     snapshot = warehouse.get_metric_snapshot()
-    metric_ok = 0.8 <= snapshot.anomaly_ratio <= 1.3
-    all_passed = report.total > 0 and report.failed == 0 and report.passed == report.total
-    return report, snapshot, all_passed and metric_ok
+    return report, snapshot, repair_passed(report, snapshot)
 
 
 def make_git_artifact(patch: ProposedPatch, incident_id: str, summary: str) -> GitArtifact:

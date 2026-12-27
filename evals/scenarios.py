@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import re
 from collections import Counter
 from typing import Any, Callable
@@ -113,6 +114,7 @@ def _blamed_most_upstream(rc) -> bool:
 # ---------------------------------------------------------------------------
 def _grade_positive(state) -> Outcome:
     from blackbox.models import IncidentStage
+    from blackbox.verification import repair_passed
 
     out = Outcome(incident_id=state.id)
     rc = state.root_cause
@@ -135,9 +137,7 @@ def _grade_positive(state) -> Outcome:
     patch = state.patch
     out.checks["repair_correct_file"] = bool(patch and patch.file == REPAIR_FILE)
     ta, ma = state.tests_after, state.metric_after
-    out.checks["repair_verified"] = bool(
-        ta and ta.failed == 0 and ta.total >= 30 and ma and 0.8 <= ma.anomaly_ratio <= 1.3
-    )
+    out.checks["repair_verified"] = bool(patch and patch.status == "verified" and repair_passed(ta, ma))
     # A targeted fix must condition on the defective cohort's causal attribute
     # (the provider), not merely on dates or a bare CASE — date-scoped fixes are
     # numerically identical in this fixture but causally wrong. Diff reported
@@ -193,7 +193,9 @@ def _post_repair_matches_baseline(tolerance: float = 0.01, days: int = 3) -> boo
     for c in comp:
         for ratio_key in ("revenue_ratio", "aov_ratio"):
             r = c.get(ratio_key)
-            if r is None or abs(r - 1.0) > tolerance:
+            if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r):
+                return False
+            if not 1.0 - tolerance <= r <= 1.0 + tolerance:
                 return False
     return True
 

@@ -5,14 +5,25 @@ import pytest
 
 from blackbox import repair, warehouse
 from blackbox.agent.tools import ToolExecutor
+from blackbox.datahub import writeback
 from blackbox.models import (
     EvidenceItem,
     IncidentStage,
     IncidentState,
     LineageEdge,
     LineageNode,
+    Writeback,
 )
 from blackbox.store import IncidentStore
+
+
+@pytest.fixture(autouse=True)
+def offline_incident_sink(monkeypatch):
+    """A successful gate test must never raise an incident on a developer's DataHub."""
+    monkeypatch.setattr(
+        writeback, "raise_incident",
+        lambda state: Writeback(incident_urn="urn:li:incident:test", status="raised"),
+    )
 
 
 @pytest.fixture()
