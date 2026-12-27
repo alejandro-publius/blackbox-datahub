@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m evals.run_one")
     parser.add_argument("scenario", help="scenario name (see evals.scenarios.SCENARIOS)")
     parser.add_argument("--out", required=True, help="path to write the JSON result")
@@ -33,13 +33,13 @@ def main() -> int:
         "(implied by the datahub_ablation scenario)",
     )
     parser.add_argument("--trial", type=int, default=1, help="trial index (bookkeeping only)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.trial < 1:
+        parser.error("--trial must be positive")
 
-    # MUST happen before the first blackbox import (module-level settings singleton).
-    if args.disable_datahub or args.scenario == "datahub_ablation":
-        os.environ["BLACKBOX_DISABLE_DATAHUB"] = "true"
-
-    from evals import harness, scenarios  # deferred: env is now finalized
+    os.environ["BLACKBOX_CREATE_PR"] = "false"
+    # These modules defer all blackbox imports, including settings construction.
+    from evals import harness, scenarios
 
     scenario = scenarios.SCENARIOS.get(args.scenario)
     if scenario is None:
@@ -49,20 +49,27 @@ def main() -> int:
         )
         return 2
 
+    # Set these before the first blackbox import, including for standalone invocations.
+    out_path = Path(args.out)
+    harness.INCIDENTS_DIR = harness.trial_incidents(out_path)
+    os.environ["INCIDENTS_DIR"] = str(harness.INCIDENTS_DIR)
+    disable_datahub = args.disable_datahub or scenario.disable_datahub or not scenario.requires_datahub
+    if disable_datahub:
+        os.environ["BLACKBOX_DISABLE_DATAHUB"] = "true"
+
     started_at = datetime.now(timezone.utc).isoformat()
     result = harness.run_scenario(scenario)
 
     payload = result.to_dict()
     payload["trial"] = args.trial
     payload["started_at"] = started_at
-    payload["disable_datahub"] = bool(args.disable_datahub or scenario.disable_datahub)
+    payload["disable_datahub"] = disable_datahub
     payload["description"] = scenario.description
 
-    out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2, default=str) + "\n")
     print(f"[{result.scenario}] {result.status} ({result.wall_time_s}s) -> {out_path}")
-    return 0
+    return 0 if result.status == "passed" else 1
 
 
 if __name__ == "__main__":
