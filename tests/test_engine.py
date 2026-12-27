@@ -1,11 +1,15 @@
 """Unit tests for the incident engine's honesty gates: stage ordering, evidence-gated
 root-cause confirmation, repair path safety, and read-only SQL enforcement."""
 
+import json
+
 import pytest
 
 from blackbox import repair, warehouse
+from blackbox.agent.evidence import diagnosis_supported
 from blackbox.agent.tools import ToolExecutor
-from blackbox.datahub import writeback
+from blackbox.datahub import client as dh
+from blackbox.datahub import mcp_bridge, writeback
 from blackbox.models import (
     EvidenceItem,
     IncidentStage,
@@ -76,7 +80,10 @@ def executor_with_lineage(state, store) -> ToolExecutor:
 
 def add_evidence(state, kind, source, data=None) -> EvidenceItem:
     if kind == "lineage" and data is None:
-        data = {"nodes": [node.model_dump() for node in state.nodes]}
+        data = {
+            "nodes": [node.model_dump() for node in state.nodes],
+            "edges": [edge.model_dump() for edge in state.edges],
+        }
     if kind == "profile" and isinstance(data, dict):
         data = {"as_of": "2026-08-09", "reference_days": 28, **data}
     ev = EvidenceItem(kind=kind, source=source, title=f"{kind} evidence", detail="", data=data)
@@ -101,6 +108,88 @@ def test_terminal_stages_are_sticky(state):
 
 
 # ---------------------------------------------------------- root cause gating
+
+
+@pytest.mark.parametrize("hops", [0, -1, True, 1.5])
+def test_invalid_hop_count_never_looks_up_or_records_an_asset(state, store, monkeypatch, hops):
+    monkeypatch.setattr(dh, "_mcp_hop", lambda *_: pytest.fail("unexpected DataHub lookup"))
+    result = ToolExecutor(state, store).dispatch(
+        "datahub_lineage", {"urn": URN_RAW, "direction": "UPSTREAM", "max_hops": hops},
+    )
+    assert "max_hops" in json.loads(result)["error"]
+    assert not state.nodes and not state.edges and not state.evidence
+
+
+@pytest.mark.parametrize("mcp", [None, []], ids=["fallback", "empty"])
+@pytest.mark.parametrize("dataset", [None, {"urn": URN_STG}, {"urn": URN_RAW}],
+                         ids=["missing", "mismatched", "isolated"])
+def test_empty_hop_needs_confirmation_and_explicit_metadata(state, store, monkeypatch, dataset, mcp):
+    """A starting URN alone says nothing about the existence of a dataset."""
+
+    class Graph:
+        def execute_graphql(self, query, variables):
+            assert variables["urn"] == URN_RAW
+            return {"dataset": dataset}
+
+    monkeypatch.setattr(dh, "_mcp_hop", lambda *_: mcp)
+    monkeypatch.setattr(dh, "_ack_hop", lambda *_: None)
+    monkeypatch.setattr(dh, "_graph", Graph)
+    monkeypatch.setattr(type(mcp_bridge.bridge), "available", property(lambda self: False))
+    ex = ToolExecutor(state, store)
+    result = json.loads(ex.dispatch("datahub_lineage", {"urn": URN_RAW, "direction": "UPSTREAM"}))
+    if not dataset or dataset["urn"] != URN_RAW:
+        assert "did not confirm" in result["error"]
+        assert not state.nodes and not state.edges and not state.evidence
+        return
+
+    assert state.node(URN_RAW) and not state.edges
+    profile = add_evidence(state, "profile", "warehouse", {
+        "table": "raw.raw_orders", "column": "amount", "median_ratio": 99.6,
+    })
+    args = ("unit change", URN_RAW, "amount", "")
+    assert "error" in ex.t_confirm_root_cause(*args, [result["evidence_id"], profile.id])
+    assert not state.root_cause and not state.writeback
+    metadata = ex.t_datahub_get_dataset(URN_RAW)
+    assert ex.t_confirm_root_cause(*args, [metadata["evidence_id"], profile.id])["ok"]
+    assert diagnosis_supported(state)
+
+
+@pytest.mark.parametrize("transport", ["datahub-mcp-server", "datahub-graphql"])
+@pytest.mark.parametrize("root,direction,neighbor", [
+    (URN_RAW, "DOWNSTREAM", URN_STG), (URN_STG, "UPSTREAM", URN_RAW),
+], ids=["downstream", "upstream"])
+def test_lineage_citation_needs_its_own_relationship(
+    state, store, monkeypatch, root, direction, neighbor, transport,
+):
+    class Graph:
+        def execute_graphql(self, query, variables):
+            assert variables == {"urn": root, "direction": direction}
+            rel = {"entity": {"type": "DATASET", "urn": neighbor}}
+            return {"dataset": {"urn": root, "lineage": {"relationships": [rel]}}}
+
+    mcp = [{"urn": neighbor}] if transport == "datahub-mcp-server" else None
+    monkeypatch.setattr(dh, "_mcp_hop", lambda *_: mcp)
+    monkeypatch.setattr(dh, "_ack_hop", lambda *_: None)
+    monkeypatch.setattr(dh, "_graph", Graph)
+    monkeypatch.setattr(dh, "_column_lineage_for", lambda *_: {})
+    ex = ToolExecutor(state, store)
+    lineage = ex.t_datahub_lineage(root, direction, max_hops=1)
+    evidence = state.evidence_by_id(lineage["evidence_id"])
+    assert evidence.transport == transport
+    assert [(edge.source, edge.target) for edge in state.edges] == [(URN_RAW, URN_STG)]
+    profile = add_evidence(state, "profile", "warehouse", {
+        "table": "raw.raw_orders", "column": "amount", "median_ratio": 99.6,
+    })
+    assert ex.t_confirm_root_cause(
+        "unit change", URN_RAW, "amount", "", [lineage["evidence_id"], profile.id],
+    )["ok"]
+    assert diagnosis_supported(state)
+    # A prior graph in the incident cannot supply a missing edge in a citation.
+    for source, target in [(URN_STG, URN_FCT), (URN_RAW, URN_FCT), (URN_RAW, URN_RAW)]:
+        evidence.data["edges"] = [{"source": source, "target": target}]
+        assert not diagnosis_supported(state)
+    del evidence.data["edges"]
+    assert not diagnosis_supported(state)
 
 
 def test_confirm_root_cause_rejects_without_evidence(state, store):

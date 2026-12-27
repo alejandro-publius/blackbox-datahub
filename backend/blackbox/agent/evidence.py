@@ -27,10 +27,23 @@ def _names_asset(item: EvidenceItem, urn: str) -> bool:
     if item.kind == "metadata":
         return item.data.get("urn") == urn
     if item.kind == "lineage":
+        # Older results echo the requested root even when DataHub found
+        # nothing. Require a relationship involving this asset in this
+        # citation. An isolated dataset can still be cited via metadata.
         nodes = item.data.get("nodes")
-        return isinstance(nodes, list) and any(
-            isinstance(node, dict) and node.get("urn") == urn for node in nodes
-        )
+        edges = item.data.get("edges")
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            return False
+        observed = [
+            node["urn"] for node in nodes
+            if isinstance(node, dict) and isinstance(node.get("urn"), str) and node["urn"]
+        ]
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            source, target = edge.get("source"), edge.get("target")
+            if source != target and urn in (source, target) and source in observed and target in observed:
+                return True
     return False
 
 

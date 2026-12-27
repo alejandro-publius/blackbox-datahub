@@ -52,7 +52,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "urn": {"type": "string"},
                 "direction": {"type": "string", "enum": ["UPSTREAM", "DOWNSTREAM"]},
-                "max_hops": {"type": "integer", "default": 3},
+                "max_hops": {"type": "integer", "minimum": 1, "default": 3},
             },
             "required": ["urn", "direction"],
         },
