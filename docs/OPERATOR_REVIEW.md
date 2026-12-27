@@ -43,7 +43,7 @@ A raw value of 725 represents $7.25 for the affected provider and $725 for the o
 | Action | Effects and controls |
 |---|---|
 | Start investigation | Uses the configured model, may incur API charges, reads the warehouse and DataHub, and saves a local transcript. An accepted diagnosis attempts to open a DataHub incident before repair review. |
-| Request a draft | A second model phase proposes a single SQL transform. The server recomputes its diff and records the evidence, fixture revision, Git base, destination and 15-minute expiry. |
+| Request a draft | A second model phase proposes a single SQL transform. The server recomputes its diff and records the evidence, fixture revision, Git base, DataHub and optional GitHub destinations and 15-minute expiry. |
 | Decline | Records `DECLINED`. No repair is executed and no resolution is sent. The operator can still decline an expired draft. |
 | Approve | Consumes the matching pending review. The controller checks current inputs again before running the saved bytes. There is no new model turn between approval and testing. An intervening edit requires a new investigation. |
 | Verify and install | Builds a temporary warehouse from captured CSVs and SQL, with external DuckDB access disabled after import. Success requires all 32 distinct checks, a consistent pytest exit, the same KPI day, a healthy status and ratios in [0.8, 1.3]. A passing change replaces the working transform and warehouse files. |
@@ -57,6 +57,7 @@ A raw value of 725 represents $7.25 for the affected provider and $725 for the o
 - Installation is atomic per file. A later failure triggers a guarded rollback. If another edit prevents recovery, inspect `git status`, the incident JSON, the transform and its `.sql.orig` backup. Preserve human edits before rebuilding. Do not run the API, CLI and evals against the same checkout concurrently.
 - A reset is a separate write. The dashboard reset restores only a recognized demo edit, regenerates the incident fixture, closes matching active demo incidents, removes generated history and tags, and ingests demo metadata. It clears local incident records after successful metadata refresh. If the reset reports partial completion, inspect the local files and DataHub before proceeding. `make demo-reset` handles local files and records only. Both retain Git branches. Neither closes PRs.
 - Keep `BLACKBOX_CREATE_PR=false` unless you intend to publish. A reviewed PR requires a matching GitHub `origin`, its local default tracking ref at the reviewed base, and authenticated `gh`. The app verifies the open PR’s repository, head and base after pushing. A new remote commit or interrupted connection can make confirmation fail. Inspect the remote before retrying.
+- Check the DataHub endpoint before approval. Custom paths have a short identifier so the display can omit the path. Changing the configured URL invalidates earlier drafts. Keep credentials in the separate token setting. The URL check cannot detect a change of tenant behind the same address.
 - A DataHub readback describes what was visible at that time. Concurrent edits can still intervene. Git, the warehouse and DataHub do not share a transaction. A process interruption may require manual reconciliation.
 
 ## Regression map

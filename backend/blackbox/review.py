@@ -34,7 +34,10 @@ def _fingerprint(state: IncidentState, expires: str, target: str | None) -> str:
         "metric_before", "tests_before", "evidence", "patch", "writeback",
     }
     payload = state.model_dump(include=fields, mode="json")
-    payload.update(expires=expires, publish_pr=settings.blackbox_create_pr, target=target, policy=1)
+    payload.update(
+        expires=expires, publish_pr=settings.blackbox_create_pr, target=target,
+        datahub=candidate.datahub_target(), policy=2,
+    )
     return repair.digest(json.dumps(payload, sort_keys=True, allow_nan=False).encode())
 
 
@@ -51,6 +54,7 @@ def request_review(state: IncidentState) -> RepairReview:
     return RepairReview(
         fingerprint=_fingerprint(state, expires, target), expires_at=expires,
         publish_pr=settings.blackbox_create_pr, publish_target=target,
+        datahub_target=candidate.datahub_target(),
     )
 
 
@@ -63,6 +67,7 @@ def require_fresh(state: IncidentState) -> None:
     if (
         review.publish_pr != settings.blackbox_create_pr
         or review.publish_target != _destination()
+        or review.datahub_target != candidate.datahub_target()
         or review.fingerprint != _fingerprint(state, review.expires_at, review.publish_target)
     ):
         raise ValueError("proposal, evidence or publication settings changed. Start a new investigation")

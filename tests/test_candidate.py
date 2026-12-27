@@ -135,8 +135,8 @@ def test_interrupted_install_restores_owned_files_and_preserves_edits(fixture, m
     assert (fixture / FILE).with_suffix(".sql.orig").exists() is edit
 
 
-@pytest.mark.parametrize("change", ["csv", "other_sql", "baseline", "metric", "draft", "base"])
-def test_old_proposals_cannot_authorize_a_new_fixture(fixture, change):
+@pytest.mark.parametrize("change", ["csv", "other_sql", "baseline", "metric", "draft", "base", "gms"])
+def test_old_proposals_cannot_authorize_a_new_fixture(fixture, change, monkeypatch):
     state = proposal(fixture)
     paths = {
         "csv": "data/sources/raw_orders.csv",
@@ -149,6 +149,8 @@ def test_old_proposals_cannot_authorize_a_new_fixture(fixture, change):
         path.write_bytes(path.read_bytes() + b"\n")
     elif change == "draft":
         state.patch.new_content += "-- added later\n"
+    elif change == "gms":
+        monkeypatch.setattr(settings, "datahub_gms_url", "https://other.invalid/gms")
     else:
         git(fixture, "commit", "--allow-empty", "-qm", "Changed base")
     with pytest.raises(ValueError, match="changed|local changes"):

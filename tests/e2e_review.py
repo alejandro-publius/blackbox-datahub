@@ -47,6 +47,7 @@ def frontend():
 @pytest.fixture
 def backend(tmp_path, monkeypatch):
     root = new_checkout(tmp_path, monkeypatch)
+    monkeypatch.setattr(api.settings, "datahub_gms_url", "https://review-demo.invalid/gms")
     demo = scripted_service(root, monkeypatch)
     # Use a real SSE connection. The private checkout has no remote and the
     # only enabled model/metadata adapters are the scripted ones above.
@@ -112,6 +113,7 @@ def test_review_in_browser(frontend, backend, width, height, decision):
         expect(review).to_contain_text("raw.raw_orders.amount")
         expect(review).to_contain_text("median of 28 reference days")
         expect(review).to_contain_text("GitHub publication is off.")
+        expect(review).to_contain_text("https://review-demo.invalid/gms")
         expect(review.locator("pre").first).to_contain_text(FIX)
         assert (root / FILE).read_text() == demo.original
         assert not demo.resolved

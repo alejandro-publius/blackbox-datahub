@@ -108,7 +108,7 @@ export function RepairReviewDialog({
         <p className="text-sm leading-relaxed text-zinc-300">
           Approval tests this draft in a separate warehouse. Only after all 32 checks pass and the
           KPI returns to range will BlackBox install the repair, commit it locally and request a
-          DataHub update.{" "}
+          DataHub update at <strong className="break-all">{review.datahub_target ?? "an unrecorded destination (request a new draft)"}</strong>.{" "}
           {review.publish_pr && review.publish_target ? (
             <strong className="break-all text-amber-300">
               It will also push a branch and request a GitHub PR against {review.publish_target}.

@@ -10,6 +10,7 @@ import json
 import subprocess
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import repair, warehouse
 from .config import REPO_ROOT, settings
@@ -53,19 +54,43 @@ def _read_inputs() -> dict[str, bytes]:
     return files
 
 
+def datahub_target() -> str:
+    """Identify the destination without displaying tokens or custom path contents."""
+    raw = settings.datahub_gms_url
+    try:
+        parsed = urlsplit(raw)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        raise ValueError("invalid DataHub endpoint") from None
+    if (
+        parsed.scheme not in ("http", "https") or not host or parsed.username is not None
+        or parsed.query or parsed.fragment or any(c.isspace() for c in raw)
+    ):
+        raise ValueError("use an HTTP(S) DataHub endpoint and configure credentials separately")
+    host = f"[{host}]" if ":" in host else host
+    origin = f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")
+    path = parsed.path.rstrip("/")
+    if path in ("", "/gms"):
+        return origin + path
+    # The full endpoint is bound in revision(). Show only a label for custom routes.
+    return f"{origin} (path ID {repair.digest(path.encode())[:12]})"
+
+
 def revision(files: dict[str, bytes] | None = None) -> str:
-    """Bind the source commit, actual inputs and observed preflight warehouse."""
+    """Bind the source, actual inputs, warehouse and metadata destination."""
     if files is None:
         files = _read_inputs()
     manifest = {name: repair.digest(data) for name, data in files.items()}
     manifest["HEAD"] = repair.git_head()
+    datahub_target()  # refuse embedded credentials before computing the revision
+    manifest["DATAHUB_GMS_URL"] = repair.digest(settings.datahub_gms_url.encode())
     return repair.digest(json.dumps(manifest, sort_keys=True).encode())
 
 
 def require_current(state: IncidentState) -> dict[str, bytes]:
     files = _read_inputs()
     if not state.input_revision or revision(files) != state.input_revision:
-        raise ValueError("the fixture or code changed. Start a new investigation")
+        raise ValueError("the fixture or code changed, or DataHub moved. Start a new investigation")
     return files
 
 

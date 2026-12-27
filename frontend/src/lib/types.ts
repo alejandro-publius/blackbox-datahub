@@ -104,6 +104,7 @@ export interface RepairReview {
   expires_at: string;
   publish_pr: boolean;
   publish_target?: string | null;
+  datahub_target?: string | null;
   decision: "pending" | "approved" | "declined";
   decided_at?: string | null;
 }

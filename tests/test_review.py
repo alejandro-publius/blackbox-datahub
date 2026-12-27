@@ -103,7 +103,9 @@ def test_decline_survives_reload_and_never_executes(client, draft):
     assert not saved.can_advance_to(IncidentStage.REPAIR_TESTING)
 
 
-@pytest.mark.parametrize("change", ["other", "expiry", "incident", "evidence", "proposal", "publication"])
+@pytest.mark.parametrize("change", [
+    "other", "expiry", "incident", "evidence", "proposal", "publication", "gms", "old_draft",
+])
 def test_approval_is_bound_to_the_reviewed_state(client, draft, change, monkeypatch):
     fingerprint = draft.review.fingerprint
     if change == "other":
@@ -116,6 +118,11 @@ def test_approval_is_bound_to_the_reviewed_state(client, draft, change, monkeypa
         draft.root_cause.evidence_ids.append("different")
     elif change == "proposal":
         draft.patch.diff += "changed"
+    elif change == "gms":
+        assert not draft.review.publish_pr
+        monkeypatch.setattr(settings, "datahub_gms_url", "https://elsewhere.invalid/gms")
+    elif change == "old_draft":
+        draft.review.datahub_target = None
     else:
         monkeypatch.setattr(settings, "blackbox_create_pr", True)
     response = decision(client, draft, fingerprint=fingerprint)
@@ -124,7 +131,21 @@ def test_approval_is_bound_to_the_reviewed_state(client, draft, change, monkeypa
     assert draft.git_artifact is None
     if change == "expiry":
         assert "expired" in response.json()["detail"]
+    if change in ("expiry", "gms", "old_draft"):
         assert decision(client, draft, approve=False).status_code == 200
+
+
+def test_datahub_destination_excludes_tokens_and_custom_paths(monkeypatch):
+    monkeypatch.setattr(settings, "datahub_gms_token", "credential-for-gms")
+    monkeypatch.setattr(settings, "datahub_gms_url", "https://datahub.invalid:8000/gms")
+    assert candidate.datahub_target() == "https://datahub.invalid:8000/gms"
+    monkeypatch.setattr(settings, "datahub_gms_url", "https://datahub.invalid/internal-route")
+    assert "internal-route" not in candidate.datahub_target()
+    for url in ("https://user:private@datahub.invalid", "https://datahub.invalid/?token=private"):
+        monkeypatch.setattr(settings, "datahub_gms_url", url)
+        with pytest.raises(ValueError, match="configure credentials separately") as error:
+            candidate.datahub_target()
+        assert "private" not in str(error.value)
 
 
 def test_only_an_explicit_decision_can_authorize_work(client, draft):

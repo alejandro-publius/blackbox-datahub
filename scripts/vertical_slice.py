@@ -44,7 +44,8 @@ def main() -> None:
             print("Asset:", final.root_cause.asset_urn, "Field:", final.root_cause.field)
             print("Base:", final.patch.base_commit, "Expires:", final.review.expires_at)
             print(final.patch.diff)
-            print("A passing repair will be installed, committed locally and sent for DataHub resolution.")
+            print("A passing repair will be installed and committed locally.")
+            print("Request DataHub resolution at", final.review.datahub_target)
             if final.review.publish_pr and final.review.publish_target:
                 print("Also push a branch and request a GitHub PR against", final.review.publish_target)
             try:

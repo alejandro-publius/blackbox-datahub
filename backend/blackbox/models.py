@@ -139,6 +139,7 @@ class RepairReview(BaseModel):
     expires_at: str
     publish_pr: bool
     publish_target: str | None = None
+    datahub_target: str | None = None
     decision: Literal["pending", "approved", "declined"] = "pending"
     decided_at: str | None = None
 
