@@ -8,7 +8,7 @@ from typing import Any
 
 from anthropic import Anthropic
 
-from .. import repair, tracing, warehouse
+from .. import candidate, repair, tracing, warehouse
 from ..config import settings
 from ..models import IncidentStage, IncidentState
 from ..store import IncidentStore
@@ -39,13 +39,15 @@ def run_investigation(
 
     # Pre-flight deterministic context (before/after story needs a 'before')
     try:
+        state.input_revision = candidate.revision()
         state.metric_before = warehouse.get_metric_snapshot()
+        state.tests_before = warehouse.run_invariants()
+        candidate.require_current(state)
     except Exception as e:
         state.error = f"warehouse unavailable: {e}"
         state.stage = IncidentStage.FAILED
         store.save(state)
         return state
-    state.tests_before = warehouse.run_invariants()
     store.save(state)
 
     if pause_before_repair:

@@ -19,7 +19,7 @@ import subprocess
 
 import pytest
 
-from blackbox import repair
+from blackbox import candidate, repair
 from blackbox.agent.tools import ToolExecutor
 from blackbox.config import settings
 from blackbox.models import (
@@ -393,7 +393,7 @@ def test_push_targets_only_the_fix_branch_ref(pr_on, monkeypatch):
     pushes = [c for c in calls if c[:2] == ["git", "push"]]
     assert len(pushes) == 1, "a successful push must not be retried"
     refspec = pushes[0][-1]
-    assert refspec == f"refs/heads/{artifact.branch}:refs/heads/{artifact.branch}"
+    assert refspec == f"{artifact.commit}:refs/heads/{artifact.branch}"
     assert "main" not in refspec and "master" not in refspec
     assert "--force" not in pushes[0]
     assert pushes[0][2] == "origin", "only `origin` may be pushed to"
@@ -439,7 +439,7 @@ def test_missing_gh_binary_is_treated_as_not_ready(pr_on, monkeypatch):
 @pytest.mark.parametrize(
     "responses, expected",
     [
-        # push rejected by the remote (and the single permitted retry also fails)
+        # A rejected push must not trigger a force push.
         ({"git remote": (0, "origin\n"), "gh auth status": (0, ""), "git push": (1, "")}, "failed"),
         # push works, gh rate-limits / errors and no PR exists to fall back to
         (
@@ -452,7 +452,7 @@ def test_missing_gh_binary_is_treated_as_not_ready(pr_on, monkeypatch):
 def test_remote_failures_are_reported_not_raised(pr_on, monkeypatch, responses, expected):
     calls: list[list[str]] = []
     monkeypatch.setattr(repair, "_run", fake_runner(responses, calls))
-    artifact = GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat="")
+    artifact = GitArtifact(branch="blackbox/fix-x", commit="a" * 40, diff_stat="")
 
     out = repair.publish_repair_pr(verified_state(), artifact)
 
@@ -460,6 +460,8 @@ def test_remote_failures_are_reported_not_raised(pr_on, monkeypatch, responses, 
     assert out["url"] is None
     assert artifact.pr_url is None, "a failed publication must not fake a PR url"
     assert out["detail"]
+    assert len([c for c in calls if c[:2] == ["git", "push"]]) == 1
+    assert not any("--force" in c for c in calls)
 
 
 def test_existing_pr_is_reused_instead_of_failing(pr_on, monkeypatch):
@@ -472,7 +474,7 @@ def test_existing_pr_is_reused_instead_of_failing(pr_on, monkeypatch):
             calls,
         ),
     )
-    artifact = GitArtifact(branch="blackbox/fix-x", commit="a", diff_stat="")
+    artifact = GitArtifact(branch="blackbox/fix-x", commit="a" * 40, diff_stat="")
     out = repair.publish_repair_pr(verified_state(), artifact)
     assert out["status"] == "created"
     assert artifact.pr_url == "https://github.com/acme/bb/pull/3"
@@ -513,10 +515,9 @@ def _stub_verified_repair(monkeypatch, state):
     """Make t_propose_repair reach VERIFIED without touching the warehouse."""
     patch = ProposedPatch(file="pipeline/transforms/stg_orders.sql", diff=DIFF, reasoning="r")
     monkeypatch.setattr(repair, "propose_patch", lambda f, c, r: patch)
-    monkeypatch.setattr(repair, "apply_patch", lambda p, c: None)
     monkeypatch.setattr(
-        repair, "verify_repair",
-        lambda: (
+        candidate, "verify_and_install",
+        lambda st: (
             InvariantReport(total=32, passed=32, failed=0),
             MetricSnapshot(kpi_day="2026-08-09", revenue=27373.23, expected_revenue=29349.39,
                            anomaly_ratio=0.9327, status="ok"),

@@ -85,6 +85,10 @@ export interface ProposedPatch {
   diff: string;
   reasoning: string;
   status: "proposed" | "applied" | "testing" | "verified" | "rejected";
+  new_content?: string | null;
+  before_sha256?: string | null;
+  after_sha256?: string | null;
+  base_commit?: string | null;
 }
 
 export interface TestReport {
@@ -111,6 +115,7 @@ export interface IncidentState {
   edges: LineageEdge[];
   hypotheses: Hypothesis[];
   evidence: EvidenceItem[];
+  input_revision?: string | null;
   patch?: ProposedPatch;
   tests_before?: TestReport;
   tests_after?: TestReport;

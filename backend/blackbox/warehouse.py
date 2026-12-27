@@ -6,8 +6,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -182,9 +184,11 @@ def compare_to_baseline(last_days: int = 10) -> dict[str, Any]:
     return {"comparisons": comparisons, "baseline_source": str(baseline_path.relative_to(REPO_ROOT))}
 
 
-def get_metric_snapshot() -> MetricSnapshot:
-    raw = json.loads(settings.metric_snapshot_path.read_text())
-    baseline_path = settings.baselines_dir / "daily_revenue_baseline.json"
+def get_metric_snapshot(root: Path | None = None) -> MetricSnapshot:
+    metric = settings.metric_snapshot_path if root is None else root / "data/warehouse/metric_snapshot.json"
+    raw = json.loads(metric.read_text())
+    baselines = settings.baselines_dir if root is None else root / "pipeline/baselines"
+    baseline_path = baselines / "daily_revenue_baseline.json"
     baseline = {}
     if baseline_path.exists():
         baseline = {r["day"]: r["revenue_usd"] for r in json.loads(baseline_path.read_text())}
@@ -219,28 +223,30 @@ def list_transforms() -> list[str]:
     return sorted(p.name for p in settings.transforms_dir.glob("*.sql"))
 
 
-def rebuild_warehouse() -> dict[str, Any]:
-    """Re-run the pipeline (transforms currently on disk) against the source CSVs."""
-    proc = subprocess.run(
-        ["uv", "run", "python", "pipeline/run.py"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=300,
+def _run_pipeline(root: Path, args: list[str], timeout: int) -> subprocess.CompletedProcess:
+    # The build and invariants need DuckDB and pytest, never API keys, .env,
+    # provider credentials, ambient pytest addopts or third-party test plugins.
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "SYSTEMROOT", "TMPDIR") if key in os.environ}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return subprocess.run(
+        [sys.executable, "-I", *args], cwd=root, env=env,
+        capture_output=True, text=True, timeout=timeout,
     )
+
+
+def rebuild_warehouse(root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Build from the transforms and CSVs in the supplied fixture."""
+    proc = _run_pipeline(root, ["pipeline/run.py"], timeout=90)
     return {"ok": proc.returncode == 0, "stdout": proc.stdout[-2000:], "stderr": proc.stderr[-2000:]}
 
 
-def run_invariants() -> TestReport:
+def run_invariants(root: Path = REPO_ROOT) -> TestReport:
     """Run the pipeline invariant suite; parse structured results from junit xml."""
     with tempfile.TemporaryDirectory(prefix="blackbox-invariants-") as tmp:
         xml_path = Path(tmp) / "invariants.xml"
-        proc = subprocess.run(
-            ["uv", "run", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=600,
+        proc = _run_pipeline(
+            root, ["-m", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
+            timeout=120,
         )
         try:
             return _invariant_report(ET.parse(xml_path).getroot(), proc.returncode)

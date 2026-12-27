@@ -126,6 +126,11 @@ class ProposedPatch(BaseModel):
     diff: str
     reasoning: str
     status: PatchStatus = "proposed"
+    # Absent on historical runs. A diff alone cannot authorize or publish bytes.
+    new_content: str | None = None
+    before_sha256: str | None = None
+    after_sha256: str | None = None
+    base_commit: str | None = None
 
 
 class TestFailure(BaseModel):
@@ -171,6 +176,7 @@ class IncidentState(BaseModel):
     edges: list[LineageEdge] = Field(default_factory=list)
     hypotheses: list[Hypothesis] = Field(default_factory=list)
     evidence: list[EvidenceItem] = Field(default_factory=list)
+    input_revision: str | None = None
     patch: ProposedPatch | None = None
     tests_before: TestReport | None = None
     tests_after: TestReport | None = None

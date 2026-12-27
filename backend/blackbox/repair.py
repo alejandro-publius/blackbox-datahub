@@ -11,8 +11,11 @@ IncidentState only — every number in it is a number some tool actually produce
 from __future__ import annotations
 
 import difflib
+import hashlib
+import re
 import subprocess
 import tempfile
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -24,20 +27,34 @@ from .verification import repair_passed
 
 
 def _resolve_transform(file_rel: str) -> Path:
-    import os
-
-    path = (REPO_ROOT / file_rel).resolve()
-    transforms = settings.transforms_dir.resolve()
-    if not str(path).startswith(str(transforms) + os.sep) or path.suffix != ".sql":
+    path = REPO_ROOT / file_rel
+    if (
+        not re.fullmatch(r"pipeline/transforms/[A-Za-z0-9_]+\.sql", file_rel)
+        or path.parent != settings.transforms_dir or path.resolve() != path
+    ):
         raise ValueError(f"repairs may only modify pipeline transforms, got {file_rel!r}")
-    if not path.exists():
+    if not path.is_file():
         raise FileNotFoundError(file_rel)
     return path
 
 
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def git_head() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+
+
 def propose_patch(file_rel: str, new_content: str, reasoning: str) -> ProposedPatch:
     path = _resolve_transform(file_rel)
-    old = path.read_text()
+    original = path.read_bytes()
+    old = original.decode("utf-8")
+    new_content = new_content.replace("\r\n", "\n")
+    if len(new_content.encode()) > 64 * 1024 or any(
+        c not in "\t\n" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in new_content
+    ):
+        raise ValueError("use a reviewable SQL file under 64 KiB without hidden control characters")
     if not new_content.endswith("\n"):
         new_content += "\n"
     diff = "".join(
@@ -50,34 +67,72 @@ def propose_patch(file_rel: str, new_content: str, reasoning: str) -> ProposedPa
     )
     if not diff:
         raise ValueError("proposed content is identical to the current file")
-    return ProposedPatch(file=file_rel, diff=diff, reasoning=reasoning, status="proposed")
+    return ProposedPatch(
+        file=file_rel, diff=diff, reasoning=reasoning, new_content=new_content,
+        before_sha256=digest(original), after_sha256=digest(new_content.encode()), base_commit=git_head(),
+    )
+
+
+def check_patch(patch: ProposedPatch) -> bytes:
+    """Recompute the diff against the current file, including unchanged context."""
+    if patch.new_content is None:
+        raise ValueError("this proposal predates reviewable repairs")
+    fresh = propose_patch(patch.file, patch.new_content, patch.reasoning)
+    if fresh != patch.model_copy(update={"status": "proposed"}):
+        raise ValueError("the SQL, proposal or base revision changed since the draft")
+    return patch.new_content.encode()
+
+
+def require_installed(patch: ProposedPatch) -> None:
+    if (
+        patch.new_content is None or digest(patch.new_content.encode()) != patch.after_sha256
+        or _resolve_transform(patch.file).read_bytes() != patch.new_content.encode()
+        or git_head() != patch.base_commit
+    ):
+        raise ValueError("the current file or base revision differs from the verified repair")
 
 
 def apply_patch(patch: ProposedPatch, new_content: str) -> None:
     path = _resolve_transform(patch.file)
+    candidate = check_patch(patch)
+    if new_content != patch.new_content and new_content + "\n" != patch.new_content:
+        raise ValueError("content differs from the proposed repair")
     backup = path.with_suffix(".sql.orig")
-    if not backup.exists():
-        backup.write_text(path.read_text())
-    if not new_content.endswith("\n"):
-        new_content += "\n"
-    path.write_text(new_content)
+    original = path.read_bytes()
+    if digest(original) != patch.before_sha256:
+        raise ValueError("the source changed before installation")
+    with backup.open("xb") as output:
+        output.write(original)
+    try:
+        replace_file(path, candidate, original)
+    except Exception:
+        backup.unlink()
+        raise
     patch.status = "applied"
+
+
+def replace_file(path: Path, data: bytes, expected: bytes) -> None:
+    """Replace a complete file in one step. Refuse edits since the last read."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as draft:
+        temp = Path(draft.name)
+        draft.write(data)
+    try:
+        temp.chmod(path.stat().st_mode & 0o777)
+        if path.is_symlink() or path.read_bytes() != expected:
+            raise ValueError(f"{path.name} changed during verification")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def revert_patch(patch: ProposedPatch) -> None:
     path = _resolve_transform(patch.file)
     backup = path.with_suffix(".sql.orig")
-    if backup.exists():
-        path.write_text(backup.read_text())
-        backup.unlink()
-    else:
-        subprocess.run(["git", "checkout", "--", patch.file], cwd=REPO_ROOT, check=False)
+    require_installed(patch)
+    if backup.is_symlink() or not backup.is_file() or digest(backup.read_bytes()) != patch.before_sha256:
+        raise ValueError("missing or changed backup, leaving the transform untouched")
+    backup.replace(path)
     patch.status = "rejected"
-
-
-def cleanup_backups() -> None:
-    for p in settings.transforms_dir.glob("*.sql.orig"):
-        p.unlink()
 
 
 def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
@@ -100,18 +155,21 @@ def verify_repair() -> tuple[TestReport, MetricSnapshot, bool]:
 def make_git_artifact(patch: ProposedPatch, incident_id: str, summary: str) -> GitArtifact:
     """Commit the verified fix on a dedicated branch via a temporary worktree so the
     main working tree (and any concurrent work) is never disturbed."""
+    if patch.status != "verified" or not patch.new_content or not patch.base_commit:
+        raise ValueError("only verified proposals with recorded content can be committed")
+    require_installed(patch)
+    candidate = patch.new_content.encode()
     branch = f"blackbox/fix-{incident_id}"
-    subprocess.run(["git", "branch", "-D", branch], cwd=REPO_ROOT, capture_output=True)
     with tempfile.TemporaryDirectory(prefix="blackbox-fix-") as wt:
         subprocess.run(
-            ["git", "worktree", "add", "-b", branch, wt, "HEAD"],
+            ["git", "worktree", "add", "--detach", wt, patch.base_commit],
             cwd=REPO_ROOT, check=True, capture_output=True,
         )
         try:
-            src = REPO_ROOT / patch.file
             dst = Path(wt) / patch.file
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(src.read_text())
+            if dst.is_symlink() or digest(dst.read_bytes()) != patch.before_sha256:
+                raise ValueError("the proposed diff does not match the Git base")
+            dst.write_bytes(candidate)
             subprocess.run(["git", "add", patch.file], cwd=wt, check=True, capture_output=True)
             msg = (
                 f"fix: {summary}\n\n"
@@ -122,6 +180,14 @@ def make_git_artifact(patch: ProposedPatch, incident_id: str, summary: str) -> G
             sha = subprocess.run(
                 ["git", "rev-parse", "HEAD"], cwd=wt, check=True, capture_output=True, text=True
             ).stdout.strip()
+            committed = subprocess.check_output(["git", "show", f"{sha}:{patch.file}"], cwd=wt)
+            paths = subprocess.check_output(
+                ["git", "diff", "--name-only", patch.base_commit, sha], cwd=wt, text=True
+            ).splitlines()
+            if committed != candidate or paths != [patch.file]:
+                raise ValueError("the Git commit differs from the verified candidate")
+            require_installed(patch)
+            subprocess.run(["git", "branch", branch, sha], cwd=wt, check=True, capture_output=True)
             stat = subprocess.run(
                 ["git", "show", "--stat", "--oneline", "HEAD"],
                 cwd=wt, check=True, capture_output=True, text=True,
@@ -405,7 +471,7 @@ def try_create_pr(artifact: GitArtifact, title: str, body: str) -> dict[str, Any
     Refuses outright to push anything that is not a `blackbox/fix-*` branch.
     """
     branch = artifact.branch
-    if not branch.startswith(FIX_BRANCH_PREFIX):
+    if not re.fullmatch(r"blackbox/fix-[a-zA-Z0-9_-]+", branch):
         return {"status": "failed", "url": None,
                 "detail": f"refusing to push {branch!r}: only {FIX_BRANCH_PREFIX}* branches may be pushed"}
     if not _has_origin():
@@ -414,13 +480,10 @@ def try_create_pr(artifact: GitArtifact, title: str, body: str) -> dict[str, Any
         return {"status": "skipped", "url": None,
                 "detail": "`gh auth status` failed (GitHub CLI missing or not authenticated)"}
 
-    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", artifact.commit):
+        return {"status": "failed", "url": None, "detail": "missing a full verified commit id"}
+    refspec = f"{artifact.commit}:refs/heads/{branch}"
     push = _run(["git", "push", "origin", refspec], timeout=120)
-    if push.returncode != 0:
-        # The only permitted retry: a force update of this one fix branch. The
-        # refspec is fully qualified and prefix-checked above, so `main` (or any
-        # other ref) can never be the target.
-        push = _run(["git", "push", "--force", "origin", refspec], timeout=120)
     if push.returncode != 0:
         return {"status": "failed", "url": None, "detail": f"git push failed: {_stderr(push)}"}
 

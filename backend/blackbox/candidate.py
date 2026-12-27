@@ -1,0 +1,108 @@
+"""Check one SQL proposal in a fresh copy of the demo before installing it.
+
+This demo serializes writers in one API process. The hashes detect local drift.
+They are not signatures or a lock against other programs editing the checkout.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from . import repair, warehouse
+from .config import REPO_ROOT
+from .models import IncidentState, MetricSnapshot, TestFailure, TestReport
+from .verification import repair_passed
+
+_INPUTS = (
+    "pipeline/run.py", "pipeline/transforms/*.sql", "pipeline/invariants/*.py",
+    "pipeline/baselines/*.json", "data/sources/*.csv",
+)
+_OUTPUTS = ("data/warehouse/blackbox.duckdb", "data/warehouse/metric_snapshot.json")
+
+
+def _read_inputs() -> dict[str, bytes]:
+    # Pipeline files are also the base for the eventual Git commit. A commit
+    # containing only the proposed SQL must not rely on an uncommitted helper.
+    changed = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "pipeline"],
+        cwd=REPO_ROOT,
+    )
+    if changed:
+        raise ValueError("pipeline has local changes or backups. Review them before investigating")
+    if (REPO_ROOT / "data/warehouse/blackbox.duckdb.wal").exists():
+        raise ValueError("warehouse has a pending write")
+    files = {}
+    for pattern in (*_INPUTS, *_OUTPUTS):
+        paths = list(REPO_ROOT.glob(pattern))
+        if not paths:
+            raise ValueError(f"missing fixture input {pattern}")
+        for path in paths:
+            if path.resolve() != path or not path.is_file():
+                raise ValueError(f"expected a regular input file for {pattern}")
+            files[path.relative_to(REPO_ROOT).as_posix()] = path.read_bytes()
+    return files
+
+
+def revision(files: dict[str, bytes] | None = None) -> str:
+    """Bind the source commit, actual inputs and observed preflight warehouse."""
+    if files is None:
+        files = _read_inputs()
+    manifest = {name: repair.digest(data) for name, data in files.items()}
+    manifest["HEAD"] = repair.git_head()
+    return repair.digest(json.dumps(manifest, sort_keys=True).encode())
+
+
+def require_current(state: IncidentState) -> dict[str, bytes]:
+    files = _read_inputs()
+    if not state.input_revision or revision(files) != state.input_revision:
+        raise ValueError("the fixture or code changed. Start a new investigation")
+    return files
+
+
+def verify_and_install(state: IncidentState) -> tuple[TestReport, MetricSnapshot, bool]:
+    """Test the captured candidate, then copy exactly those outputs on success."""
+    patch = state.patch
+    if patch is None or not patch.new_content or not state.metric_before:
+        raise ValueError("missing proposed SQL or preflight metric")
+    files = require_current(state)
+    sql = repair.check_patch(patch)
+    if patch.file not in files or repair.digest(files[patch.file]) != patch.before_sha256:
+        raise ValueError("the candidate targets a different file")
+
+    with tempfile.TemporaryDirectory(prefix="blackbox-check-") as directory:
+        root = Path(directory)
+        for name, content in files.items():
+            if name in _OUTPUTS:
+                continue
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(sql if name == patch.file else content)
+        build = warehouse.rebuild_warehouse(root)
+        if not build["ok"]:
+            failure = TestFailure(name="build", message=build["stderr"][-500:])
+            report = TestReport(total=0, passed=0, failed=1, failures=[failure])
+            return report, state.metric_before, False
+        report = warehouse.run_invariants(root)
+        metric = warehouse.get_metric_snapshot(root)
+        if not repair_passed(report, metric) or metric.kpi_day != state.metric_before.kpi_day:
+            return report, metric, False
+        if (root / patch.file).read_bytes() != sql:
+            raise ValueError("the tested SQL changed during verification")
+        require_current(state)
+        repair.apply_patch(patch, patch.new_content)
+        installed = {}
+        try:
+            for name in _OUTPUTS:
+                data = (root / name).read_bytes()
+                repair.replace_file(REPO_ROOT / name, data, files[name])
+                installed[name] = data
+            repair.require_installed(patch)
+        except Exception:
+            for name, data in installed.items():
+                repair.replace_file(REPO_ROOT / name, files[name], data)
+            repair.revert_patch(patch)
+            raise
+        return report, metric, True

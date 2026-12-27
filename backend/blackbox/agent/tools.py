@@ -599,12 +599,20 @@ class ToolExecutor:
         self._record("patch", "git", f"Patch proposed: {file}", reasoning[:300], {"diff": patch.diff})
         self._save()
 
-        repair.apply_patch(patch, new_content)
+        return self.verify_proposal()
+
+    def verify_proposal(self) -> Any:
+        """Execute the recorded candidate. Only the controller can call this method."""
+        from .. import candidate
+
+        patch = self.state.patch
+        if not self.allow_repair or self.state.root_cause is None or not patch or patch.status != "proposed":
+            raise ValueError("verification requires a pending proposal")
         self._advance(IncidentStage.REPAIR_TESTING)
         patch.status = "testing"
         self._save()
 
-        report, snapshot, ok = repair.verify_repair()
+        report, snapshot, ok = candidate.verify_and_install(self.state)
         self.state.tests_after = report
         self.state.metric_after = snapshot
         self._record(
@@ -613,7 +621,7 @@ class ToolExecutor:
             {"tests": report.model_dump(), "metric": snapshot.model_dump()},
         )
         if not ok:
-            patch.status = "applied"
+            patch.status = "rejected"
             return {
                 "verified": False,
                 "tests": report.model_dump(),
