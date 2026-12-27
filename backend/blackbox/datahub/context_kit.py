@@ -12,8 +12,8 @@ same DataHub instance. We record which one produced each fact
 (`EvidenceItem.transport`) so a reader can see the provenance of the evidence,
 not so we can claim corroboration.
 
-Everything here degrades gracefully — if the package is absent or the call
-fails, callers fall back to MCP and then to GraphQL.
+The default SDK lock omits this optional package because of its older SDK pin.
+If MCP cannot answer, callers try this adapter and then direct GraphQL.
 
 Cloud-gated tools in the kit (`ask_datahub_chat`, `get_datahub_chat`, document
 search) are deliberately NOT used: this project targets DataHub OSS/Core only.

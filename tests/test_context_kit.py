@@ -5,6 +5,9 @@ the embedded kit is optional (its absence must not break investigation), and
 whichever transport answers is recorded honestly on the evidence.
 """
 
+import sys
+from types import ModuleType
+
 import pytest
 
 from blackbox.datahub import client as dh
@@ -21,6 +24,50 @@ def _reset_kit_state():
 # ------------------------------------------------------------ graceful degradation
 
 
+@pytest.fixture
+def kit(monkeypatch):
+    """Simulate an installed adapter without requiring its older SDK pin."""
+    import datahub.sdk
+
+    package = ModuleType("datahub_agent_context")
+    package.mcp_tools = ModuleType("datahub_agent_context.mcp_tools")
+    package.set_client = lambda client: None
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, package.mcp_tools.__name__, package.mcp_tools)
+    monkeypatch.setattr(datahub.sdk, "DataHubClient", lambda **kw: object())
+    return package
+
+
+def test_missing_package_uses_graphql(monkeypatch):
+    from blackbox.datahub import mcp_bridge
+
+    monkeypatch.setitem(sys.modules, "datahub_agent_context", None)
+    monkeypatch.setattr(type(mcp_bridge.bridge), "available", property(lambda self: False))
+
+    class Graph:
+        def execute_graphql(self, query, variables):
+            assert variables == {"q": "revenue"}
+            entity = {"urn": "urn:li:dataset:(urn:li:dataPlatform:duckdb,a.b,PROD)",
+                      "properties": {"name": "a.b"}}
+            return {"searchAcrossEntities": {"searchResults": [{"entity": entity}]}}
+
+    monkeypatch.setattr(dh, "_graph", Graph)
+    assert dh.search("revenue")[0]["via"] == "datahub-graphql"
+    assert "datahub_agent_context" in ck.failure()
+
+
+def test_kit_hit_is_attributed_when_present(kit):
+    def search(**kwargs):
+        assert kwargs == {"query": "revenue", "num_results": 5}
+        return {"searchResults": [{"entity": {
+            "urn": "urn:li:dataset:(urn:li:dataPlatform:duckdb,a.b,PROD)",
+        }}]}
+
+    kit.mcp_tools.search = search
+    hit, = ck.search("revenue", limit=5)
+    assert (hit["via"], hit["name"]) == (ck.TRANSPORT, "a.b")
+
+
 def test_unavailable_kit_returns_none_not_raises(monkeypatch):
     """A missing/broken kit yields None so callers fall back — never an exception."""
     monkeypatch.setattr(ck, "available", lambda: False)
@@ -29,7 +76,7 @@ def test_unavailable_kit_returns_none_not_raises(monkeypatch):
     assert ck.lineage_hop("urn:li:dataset:(urn:li:dataPlatform:duckdb,x,PROD)") is None
 
 
-def test_availability_failure_is_cached_and_reported(monkeypatch):
+def test_availability_failure_is_cached_and_reported(kit):
     """Initialization is attempted once, and the reason is retrievable."""
     calls = {"n": 0}
 
@@ -37,19 +84,16 @@ def test_availability_failure_is_cached_and_reported(monkeypatch):
         calls["n"] += 1
         raise RuntimeError("gms unreachable")
 
-    monkeypatch.setattr("datahub_agent_context.set_client", boom, raising=False)
+    kit.set_client = boom
     assert ck.available() is False
     assert ck.available() is False  # cached, not retried
     assert calls["n"] == 1
     assert "gms unreachable" in (ck.failure() or "")
 
 
-def test_kit_errors_do_not_propagate(monkeypatch):
+def test_kit_errors_do_not_propagate(kit):
     """An exception inside a kit call degrades to None."""
-    monkeypatch.setattr(ck, "available", lambda: True)
-    import datahub_agent_context.mcp_tools as tools
-
-    monkeypatch.setattr(tools, "search", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    kit.mcp_tools.search = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))
     assert ck.search("q") is None
 
 
