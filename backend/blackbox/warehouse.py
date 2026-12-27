@@ -7,14 +7,14 @@ import json
 import re
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
 from .config import REPO_ROOT, settings
-from .models import DailyPoint, MetricSnapshot, TestFailure, TestReport
+from .invariants import invalid, read_invariant_report
+from .models import DailyPoint, MetricSnapshot, TestReport
 
 _READONLY_RE = re.compile(r"^\s*(select|with|describe|show|explain)\b", re.IGNORECASE)
 
@@ -196,38 +196,23 @@ def rebuild_warehouse() -> dict[str, Any]:
 
 
 def run_invariants() -> TestReport:
-    """Run the pipeline invariant suite; parse structured results from junit xml."""
-    with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as f:
-        xml_path = f.name
-    proc = subprocess.run(
-        ["uv", "run", "pytest", "pipeline/invariants", "-q", f"--junitxml={xml_path}"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    try:
-        root = ET.parse(xml_path).getroot()
-    except ET.ParseError:
-        return TestReport(
-            total=0, passed=0, failed=1,
-            failures=[TestFailure(name="pytest", message=proc.stderr[-800:] or "junit parse error")],
-        )
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    total = int(suite.get("tests", 0))
-    errors = int(suite.get("errors", 0))
-    failed = int(suite.get("failures", 0)) + errors
-    skipped = int(suite.get("skipped", 0))
-    failures = []
-    for case in suite.iter("testcase"):
-        for bad in list(case.iter("failure")) + list(case.iter("error")):
-            failures.append(
-                TestFailure(
-                    name=f"{case.get('classname', '')}::{case.get('name', '')}",
-                    message=(bad.get("message") or "")[:400],
-                )
+    """Keep failure details on a normal failed test, reject a broken run."""
+    with tempfile.TemporaryDirectory(prefix="blackbox-invariants-") as folder:
+        path = Path(folder) / "invariants.xml"
+        try:
+            proc = subprocess.run(
+                ["uv", "run", "pytest", "pipeline/invariants", "-q", f"--junitxml={path}"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=600,
             )
-    return TestReport(total=total, passed=total - failed - skipped, failed=failed, failures=failures)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return invalid(f"Could not run invariant suite: {e}")
+        report = read_invariant_report(path)
+        if proc.returncode != 0 and (proc.returncode != 1 or report.failed == 0):
+            return invalid(f"pytest exited with status {proc.returncode}")
+        return report
 
 
 # -- helpers ------------------------------------------------------------------

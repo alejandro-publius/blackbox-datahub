@@ -50,19 +50,10 @@ fi
 echo "③ pipeline invariants on the healthy fixture …"
 if [ "$fixture_ok" = "1" ] \
    && uv run pytest pipeline/invariants -q -p no:warnings --junitxml=/tmp/bb-inv.xml >/dev/null 2>&1; then
-  read -r total bad skipped <<<"$(uv run python - <<'PY'
-import xml.etree.ElementTree as ET
-r = ET.parse("/tmp/bb-inv.xml").getroot()
-s = r if r.tag == "testsuite" else r.find("testsuite")
-print(int(s.get("tests",0)),
-      int(s.get("failures",0))+int(s.get("errors",0)),
-      int(s.get("skipped",0)))
-PY
-)"
-  if [ "$bad" = "0" ] && [ "$skipped" = "0" ] && [ "$total" -gt 0 ]; then
-    step "healthy pipeline:" "$total/$total" PASS
+  if summary=$(uv run python scripts/check_invariants.py /tmp/bb-inv.xml); then
+    step "healthy pipeline:" "$summary" PASS
   else
-    step "healthy pipeline:" "$((total-bad-skipped))/$total ($bad failing, $skipped skipped)" FAIL
+    step "healthy pipeline:" "${summary:-invalid invariant report}" FAIL
   fi
 else
   step "healthy pipeline:" "suite did not run clean" FAIL
