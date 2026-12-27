@@ -53,6 +53,14 @@ RAW_TABLES = {
 }
 
 
+def lock_connection(con: duckdb.DuckDBPyConnection) -> None:
+    """Apply the same execution limits to the warehouse and offline probes."""
+    con.execute("SET enable_external_access=false")
+    con.execute("SET memory_limit='512MB'")
+    con.execute("SET threads=2")
+    con.execute("SET lock_configuration=true")
+
+
 def run_transform(con: duckdb.DuckDBPyConnection, name: str, sql: str) -> None:
     """Each file builds exactly one known table. DuckDB enforces the I/O boundary."""
     if name not in TRANSFORM_ORDER:
@@ -100,10 +108,7 @@ def build(sources_dir: Path, warehouse_dir: Path) -> dict:
 
         # Only the fixed imports above need file access. Lock this connection
         # before executing any SQL that could have been suggested by a model.
-        con.execute("SET enable_external_access=false")
-        con.execute("SET memory_limit='512MB'")
-        con.execute("SET threads=2")
-        con.execute("SET lock_configuration=true")
+        lock_connection(con)
         transforms_dir = Path(__file__).resolve().parent / "transforms"
         for name in TRANSFORM_ORDER:
             run_transform(con, name, (transforms_dir / name).read_text())

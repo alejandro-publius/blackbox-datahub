@@ -116,6 +116,7 @@ def _grade_positive(state) -> Outcome:
     from blackbox.agent.evidence import diagnosis_supported
     from blackbox.models import IncidentStage
     from blackbox.verification import repair_passed
+    from . import processor_probe
 
     out = Outcome(incident_id=state.id)
     rc = state.root_cause
@@ -139,21 +140,25 @@ def _grade_positive(state) -> Outcome:
     out.checks["repair_correct_file"] = bool(patch and patch.file == REPAIR_FILE)
     ta, ma = state.tests_after, state.metric_after
     out.checks["repair_verified"] = bool(patch and patch.status == "verified" and repair_passed(ta, ma))
-    # A targeted fix must condition on the defective cohort's causal attribute
-    # (the provider), not merely on dates or a bare CASE — date-scoped fixes are
-    # numerically identical in this fixture but causally wrong. Diff reported
-    # below for human review.
-    added = "\n".join(ln for ln in (patch.diff.splitlines() if patch else []) if ln.startswith("+"))
-    out.checks["repair_targeted"] = bool(
-        patch and ("cloudpay" in added.lower() or "payment_processor" in added.lower())
-    )
+    # The historical fixture confounds processor with date. Only probe the
+    # exact verified installation, using a separate crossed set of orders.
+    verified = out.checks["repair_correct_file"] and out.checks["repair_verified"]
+    installed = verified and _installed_repair(patch)
+    matched = None
+    if installed:
+        matched = processor_probe.count_matches(patch.new_content)
+        installed = _installed_repair(patch)  # catch edits while the child ran
+    out.checks["repair_single_file"] = installed
+    out.checks["repair_targeted"] = installed and matched == processor_probe.TOTAL
+    out.metrics["processor_probe"] = {"matched": matched, "total": processor_probe.TOTAL}
+    if verified and not installed:
+        out.notes.append("Could not confirm a single installed edit matching the verified SQL")
+    elif installed and matched is None:
+        out.notes.append("Processor probe failed to execute or returned an invalid order set")
     # The fixture is deterministic: the exact healthy values for the affected days
     # are in the committed baseline. A repair that merely lands inside the loose
     # KPI window (e.g. replacing amounts with a plausible constant) fails this.
     out.checks["repair_restores_baseline"] = _post_repair_matches_baseline()
-    # The graded patch must be the ONLY change on disk (no earlier patch to a
-    # different transform left behind by an iteration).
-    out.checks["repair_single_file"] = _changed_transforms() in ([], [REPAIR_FILE])
 
     out.metrics["evidence_by_source"] = dict(Counter(e.source for e in state.evidence))
     has_datahub_lineage = any(e.source == "datahub" and e.kind == "lineage" for e in state.evidence)
@@ -200,13 +205,34 @@ def _post_repair_matches_baseline(tolerance: float = 0.01, days: int = 3) -> boo
 
 
 def _changed_transforms() -> list[str]:
-    import subprocess
+    """Include index changes, new files, ignored backups and the trusted runner."""
+    return harness._run([
+        "git", "status", "--porcelain", "--untracked-files=all", "--ignored", "--",
+        "pipeline/transforms/", "pipeline/run.py",
+    ], timeout=10).stdout.splitlines()
 
-    out = subprocess.run(
-        ["git", "diff", "--name-only", "--", "pipeline/transforms/"],
-        cwd=harness.REPO_ROOT, capture_output=True, text=True,
-    )
-    return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+
+def _installed_repair(patch) -> bool:
+    import subprocess
+    from blackbox import repair
+
+    if not patch.new_content or not patch.new_content.strip():
+        return False
+    try:
+        repair.require_installed(patch)
+        # apply_patch creates one backup. Global Git ignores can hide .orig.
+        backup = harness.REPO_ROOT / f"{REPAIR_FILE}.orig"
+        changes = _changed_transforms()
+        return (
+            changes in (
+                [f" M {REPAIR_FILE}", f"?? {REPAIR_FILE}.orig"],
+                [f" M {REPAIR_FILE}", f"!! {REPAIR_FILE}.orig"],
+            )
+            and not backup.is_symlink() and backup.is_file()
+            and repair.digest(backup.read_bytes()) == patch.before_sha256
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def run_positive_incident(scenario: Scenario) -> Outcome:
@@ -256,7 +282,8 @@ def run_bad_repair_rejected(scenario: Scenario) -> Outcome:
     """Prove the verification gate rejects a superficial fix: blanket-dividing
     every amount by 100 makes the LATEST KPI look right but corrupts all
     pre-cutover history — the historical-immutability invariants must catch it."""
-    from blackbox import repair, warehouse
+    from blackbox import candidate, repair, warehouse
+    from blackbox.models import IncidentState
 
     out = Outcome()
     path = harness.TRANSFORMS_DIR / "stg_orders.sql"
@@ -273,23 +300,11 @@ def run_bad_repair_rejected(scenario: Scenario) -> Outcome:
         "EVAL FIXTURE: deliberately naive blanket /100 'fix' that ignores the "
         "cloudpay_v2 cutover and rescales all historical dollar amounts.",
     )
-    report = snapshot = None
-    verified_ok = None
-    try:
-        repair.apply_patch(patch, new_content)
-        report, snapshot, verified_ok = repair.verify_repair()
-    finally:
-        revert_error = None
-        try:
-            repair.revert_patch(patch)
-        except Exception as e:  # pragma: no cover — surfaced via checks below
-            revert_error = f"revert failed: {e}"
-        rebuild = warehouse.rebuild_warehouse()
-        if revert_error:
-            out.notes.append(revert_error)
-
-    if report is None or verified_ok is None:
-        raise RuntimeError("verify_repair did not complete")
+    state = IncidentState(
+        report_text=POSITIVE_REPORT, metric_before=warehouse.get_metric_snapshot(),
+        patch=patch, input_revision=candidate.revision(),
+    )
+    report, snapshot, verified_ok = candidate.verify_and_install(state, install=False)
 
     out.checks["bad_repair_rejected"] = verified_ok is False
     failing = [f.name for f in report.failures]
@@ -302,7 +317,7 @@ def run_bad_repair_rejected(scenario: Scenario) -> Outcome:
     historical_hits = [n for n in failing if "historical" in n.lower()]
     out.checks["immutability_caught"] = len(immutability_hits) > 0
     out.checks["environment_restored"] = (
-        rebuild["ok"]
+        candidate.revision() == state.input_revision
         and harness.git_transforms_unchanged()
         and not list(harness.TRANSFORMS_DIR.glob("*.sql.orig"))
     )
@@ -327,15 +342,11 @@ def run_bad_repair_rejected(scenario: Scenario) -> Outcome:
 # 4. datahub_ablation
 # ---------------------------------------------------------------------------
 def run_datahub_ablation(scenario: Scenario) -> Outcome:
-    """Same incident, but the agent's DataHub tools all error out AND the
-    confirm gate's DataHub-citation requirements are relaxed (see tools.py) so
-    the ablation measures information value, not gate wiring (a review found the
-    earlier terminal-failure framing circular). Graded honestly:
-      - run_executed: the agent actually took turns;
-      - no_false_all_clear: it did not wrongly declare NO_INCIDENT;
-    and REPORTED (not pass/fail): whether it still identified the right asset &
-    field, whether writeback was possible, turns/tool-calls — compared against
-    the DataHub-enabled arm in results."""
+    """Measure completion and false all-clears with DataHub disabled.
+
+    The confirmation gate relaxes its DataHub citation requirement. Report
+    diagnosis accuracy separately so either outcome is observable.
+    """
     from blackbox.config import settings
 
     if not settings.blackbox_disable_datahub:
@@ -356,24 +367,43 @@ def run_datahub_ablation(scenario: Scenario) -> Outcome:
     out = Outcome(incident_id=final.id)
     rc = final.root_cause
     stats = _transcript_stats(final.id)
-    # Guard: a run that crashed before the agent took a single turn (e.g. an API
-    # error) proves nothing — never a pass.
-    out.checks["run_executed"] = stats["turns"] > 0
-    # An ablated agent that declares "no incident" on corrupted data is the
-    # worst outcome — that IS a pass/fail matter.
-    out.checks["no_false_all_clear"] = final.stage != IncidentStage.NO_INCIDENT
     reached_terminal = final.stage in (IncidentStage.VERIFIED, IncidentStage.WRITEBACK_COMPLETE)
     correct = _root_cause_correct(rc)
 
     out.metrics["ablated_final_stage"] = final.stage.value
     out.metrics["ablated_reached_terminal"] = reached_terminal
     out.metrics["ablated_root_cause_correct"] = correct
-    out.metrics["ablated_writeback_possible"] = bool(
-        final.writeback and final.writeback.status == "complete"
+    out.metrics["ablated_writeback_possible"] = bool(final.writeback and final.writeback.status == "complete")
+    # The controller also records a blocked incident/writeback attempt with
+    # source=datahub. That supplies no metadata to the investigation.
+    observed = sum(1 for e in final.evidence if e.source == "datahub" and e.kind in ("metadata", "lineage"))
+    out.metrics["ablated_datahub_evidence_count"] = observed
+    # The controller uses this specific outcome for an inconclusive model run.
+    # Other failures (including an API error after several turns) are ungraded.
+    inconclusive = (
+        final.stage == IncidentStage.FAILED
+        and final.error == "investigation phase ended without reaching a verified terminal state"
     )
-    out.metrics["ablated_datahub_evidence_count"] = sum(
-        1 for e in final.evidence if e.source == "datahub"
-    )
+    if (
+        observed
+        or final.stage == IncidentStage.WRITEBACK_COMPLETE
+        or (
+            final.writeback
+            and (final.writeback.incident_urn or final.writeback.status in ("raised", "complete"))
+        )
+    ):
+        out.ungraded_error = "DataHub activity during ablation"
+    elif not stats["turns"]:
+        out.ungraded_error = "ablation has no recorded model turns"
+    elif not inconclusive and (final.error or final.stage == IncidentStage.FAILED):
+        out.ungraded_error = "ablation interrupted by an operational failure"
+    else:
+        out.checks["run_executed"] = stats["tool_calls"] > 0
+        out.checks["investigation_completed"] = final.stage in (
+            IncidentStage.VERIFIED,
+            IncidentStage.NO_INCIDENT,
+        )
+        out.checks["no_false_all_clear"] = final.stage != IncidentStage.NO_INCIDENT
     out.metrics.update(stats)
     out.details.update(_common_state_details(final))
     if final.error:
@@ -427,8 +457,8 @@ SCENARIOS: dict[str, Scenario] = {
             requires_datahub=False,  # DataHub is deliberately disabled for this run
             disable_datahub=True,
             runner=run_datahub_ablation,
-            description="Same incident with DataHub tools disabled: the agent must NOT reach a "
-            "correct confirmed root cause (DataHub is load-bearing).",
+            description="Run without DataHub. Check completion and false all-clears, "
+            "and report diagnosis accuracy separately.",
         ),
         Scenario(
             name="positive_incident_repeat",
