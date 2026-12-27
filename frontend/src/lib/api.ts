@@ -19,6 +19,7 @@ export class ApiError extends Error {
     message: string,
     public readonly status?: number,
     public readonly url?: string,
+    public readonly partialReset = false,
   ) {
     super(message);
     this.name = "ApiError";
@@ -45,7 +46,11 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     );
   }
   if (!res.ok) {
-    throw new ApiError(`Request failed: ${res.status} ${res.statusText}`, res.status, url);
+    const problem = await res.json().catch(() => null);
+    const message = typeof problem?.detail === "string"
+      ? problem.detail
+      : `Request failed with HTTP ${res.status}`;
+    throw new ApiError(message, res.status, url, res.headers.get("X-BlackBox-Reset") === "partial");
   }
   return (await res.json()) as T;
 }
@@ -64,10 +69,17 @@ export function getLineageGraph(): Promise<LineageGraph> {
 
 export function createIncident(
   report_text: string,
+  token: string,
 ): Promise<{ incident_id: string }> {
-  return fetchJson("/api/incidents", {
+  return post("/api/incidents", token, { report_text });
+}
+
+function post<T>(path: string, token: string, body?: object): Promise<T> {
+  return fetchJson(path, {
     method: "POST",
-    body: JSON.stringify({ report_text }),
+    headers: { Authorization: `Bearer ${token}` },
+    redirect: "error",
+    body: body ? JSON.stringify(body) : undefined,
   });
 }
 
@@ -78,6 +90,7 @@ export function getIncident(id: string): Promise<IncidentState> {
 export interface IncidentListItem {
   id: string;
   stage: IncidentStage;
+  resumable: boolean;
   report_text: string;
   created_at: string;
 }
@@ -92,13 +105,17 @@ export function incidentEventsUrl(id: string): string {
   return `${API_BASE_URL}/api/incidents/${encodeURIComponent(id)}/events`;
 }
 
-export function repairIncident(id: string): Promise<{ ok: boolean }> {
-  return fetchJson(`/api/incidents/${encodeURIComponent(id)}/repair`, {
-    method: "POST",
-  });
+export function repairIncident(id: string, token: string): Promise<{ ok: boolean }> {
+  return post(`/api/incidents/${encodeURIComponent(id)}/repair`, token);
+}
+
+export function decideRepair(
+  id: string, fingerprint: string, approve: boolean, token: string,
+): Promise<{ ok: boolean }> {
+  return post(`/api/incidents/${encodeURIComponent(id)}/decision`, token, { fingerprint, approve });
 }
 
 /** Rebuilds the broken fixture — takes ~15-30s on the backend. */
-export function resetDemo(): Promise<{ ok: boolean; steps: string[] }> {
-  return fetchJson("/api/demo/reset", { method: "POST" });
+export function resetDemo(token: string): Promise<{ ok: boolean; steps: string[] }> {
+  return post("/api/demo/reset", token);
 }

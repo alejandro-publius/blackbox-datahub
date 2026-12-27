@@ -82,9 +82,9 @@ export function IncidentDialog({
                   </h2>
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Describe what you are seeing. The agent will traverse
-                  lineage, test hypotheses against the warehouse, and confirm a
-                  root cause with evidence.
+                  Investigation uses the configured model and read-only SQL.
+                  A supported diagnosis can open a DataHub incident.
+                  You will review the proposed repair before it runs.
                 </p>
               </div>
               <button
@@ -103,6 +103,7 @@ export function IncidentDialog({
               value={text}
               onChange={(e) => setText(e.target.value)}
               rows={4}
+              maxLength={4000}
               disabled={submitting}
               className="mt-4 w-full resize-none rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2.5 font-mono text-[13px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-sky-400/60 focus:ring-1 focus:ring-sky-400/40 focus:outline-none"
               placeholder="What looks wrong?"

@@ -147,7 +147,7 @@ export function RootCauseCard({
           className="bg-red-500 text-white hover:bg-red-600"
         >
           <Wrench data-icon="inline-start" />
-          {repairing ? "Repairing…" : "Repair & Verify"}
+          {repairing ? "Drafting…" : "Draft repair"}
         </Button>
       </div>
     </motion.div>

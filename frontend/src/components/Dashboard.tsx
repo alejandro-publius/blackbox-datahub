@@ -7,6 +7,8 @@ import { Siren } from "lucide-react";
 import { BackendOffline } from "@/components/BackendOffline";
 import { IncidentDialog } from "@/components/IncidentDialog";
 import { IncidentDrawer } from "@/components/IncidentDrawer";
+import { RepairReviewDialog } from "@/components/RepairReviewDialog";
+import { useOperator } from "@/components/OperatorDialog";
 import { KpiStrip } from "@/components/KpiStrip";
 import { LineagePanel } from "@/components/LineagePanel";
 import { PreviewBadge } from "@/components/PreviewBadge";
@@ -17,6 +19,7 @@ import { useIncidentStream } from "@/hooks/useIncidentStream";
 import {
   ApiError,
   createIncident,
+  decideRepair,
   getLineageGraph,
   getMetricsSnapshot,
   listIncidents,
@@ -93,6 +96,8 @@ export function Dashboard() {
   const [createError, setCreateError] = useState<string | null>(null);
 
   const [repairRequested, setRepairRequested] = useState(false);
+  const [deciding, setDeciding] = useState(false);
+  const { authorize, errorText, prompt } = useOperator();
   const [resetting, setResetting] = useState(false);
   const [overlayDismissed, setOverlayDismissed] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -111,15 +116,15 @@ export function Dashboard() {
     const anyOk =
       metricsResult.status === "fulfilled" ||
       graphResult.status === "fulfilled";
-    if (metricsResult.status === "fulfilled") setMetrics(metricsResult.value);
-    if (graphResult.status === "fulfilled") setGraph(graphResult.value);
+    setMetrics(metricsResult.status === "fulfilled" ? metricsResult.value : null);
+    setGraph(graphResult.status === "fulfilled" ? graphResult.value : null);
     setConnection(anyOk ? "online" : "offline");
     if (anyOk && resume) {
       // Resume an in-flight investigation after a page refresh.
       try {
         const incidents = await listIncidents();
         const latest = incidents[0];
-        if (latest && !isTerminalStage(latest.stage)) {
+        if (latest?.resumable && !isTerminalStage(latest.stage)) {
           setIncidentId(latest.id);
         }
       } catch {
@@ -144,7 +149,7 @@ export function Dashboard() {
     ? preview === "resolved"
       ? PLACEHOLDER_METRICS_AFTER
       : PLACEHOLDER_METRICS
-    : (incident?.metric_after ?? metrics ?? incident?.metric_before ?? null);
+    : (incident?.metric_after ?? incident?.metric_before ?? metrics ?? null);
 
   const baseGraph = preview ? PLACEHOLDER_GRAPH : graph;
 
@@ -169,6 +174,7 @@ export function Dashboard() {
   }, [baseGraph, incident]);
 
   const stage = incident?.stage ?? null;
+  const pending = !preview && stage === "REPAIR_GENERATED" && incident?.review?.decision === "pending";
   const repairing = repairRequested && stage === "ROOT_CAUSE_CONFIRMED";
 
   // Re-show the stage overlay whenever the stage advances
@@ -181,7 +187,8 @@ export function Dashboard() {
 
   const overlayAvailable =
     !!incident &&
-    ((stage === "ROOT_CAUSE_CONFIRMED" && !!incident.root_cause && !incident.patch) ||
+    (pending || (stage === "ROOT_CAUSE_CONFIRMED" && !!incident.root_cause && !incident.patch) ||
+      stage === "DECLINED" ||
       stage === "VERIFIED" ||
       stage === "WRITEBACK_COMPLETE" ||
       stage === "FAILED" ||
@@ -203,20 +210,21 @@ export function Dashboard() {
       setCreating(true);
       setCreateError(null);
       try {
-        const { incident_id } = await createIncident(reportText);
+        const token = await authorize();
+        if (!token) return;
+        const { incident_id } = await createIncident(reportText, token);
+        setActionError(null);
         setRepairRequested(false);
         setOverlayDismissed(false);
         setIncidentId(incident_id);
         setDialogOpen(false);
       } catch (err) {
-        setCreateError(
-          err instanceof ApiError ? err.message : "Failed to create incident",
-        );
+        setCreateError(errorText(err, "Failed to create incident"));
       } finally {
         setCreating(false);
       }
     },
-    [preview],
+    [preview, authorize, errorText],
   );
 
   const handleRepair = useCallback(async () => {
@@ -224,33 +232,63 @@ export function Dashboard() {
     setRepairRequested(true);
     setActionError(null);
     try {
-      await repairIncident(incident.id);
+      const token = await authorize();
+      if (!token) {
+        setRepairRequested(false);
+        return;
+      }
+      await repairIncident(incident.id, token);
     } catch (err) {
       setRepairRequested(false);
-      setActionError(
-        err instanceof ApiError ? err.message : "Repair request failed",
-      );
+      if (err instanceof ApiError && err.status === 409) setOverlayDismissed(true);
+      setActionError(errorText(err, "Draft request failed"));
     }
-  }, [incident, preview]);
+  }, [incident, preview, authorize, errorText]);
+
+  const handleDecision = async (approve: boolean) => {
+    if (!pending || !incident?.review || deciding) return;
+    setDeciding(true);
+    setActionError(null);
+    try {
+      const token = await authorize();
+      if (!token) return;
+      await decideRepair(incident.id, incident.review.fingerprint, approve, token);
+    } catch (err) {
+      setActionError(errorText(err, "Decision failed"));
+    } finally {
+      setDeciding(false);
+    }
+  };
 
   const handleResetDemo = useCallback(async () => {
     if (preview) return;
+    if (!window.confirm(
+      "Rebuild the demo and clear local incident records? This also closes active BlackBox demo " +
+      "incidents in DataHub, removes generated notes and tags, and re-ingests demo metadata. " +
+      "Git branches will stay intact.",
+    )) return;
     setResetting(true);
     setActionError(null);
     try {
-      await resetDemo(); // ~15-30s: rebuilds the broken fixture
+      const token = await authorize();
+      if (!token) return;
+      await resetDemo(token);
       setIncidentId(null);
       setRepairRequested(false);
       setOverlayDismissed(false);
       await loadBase();
     } catch (err) {
-      setActionError(
-        err instanceof ApiError ? err.message : "Reset demo failed",
-      );
+      setActionError(errorText(err, "Reset demo failed"));
+      if (err instanceof ApiError && err.partialReset) {
+        setIncidentId(null);
+        setRepairRequested(false);
+        setOverlayDismissed(false);
+      }
+      await loadBase();
     } finally {
       setResetting(false);
     }
-  }, [preview, loadBase]);
+  }, [preview, loadBase, authorize, errorText]);
 
   /* ---------------- render ---------------- */
 
@@ -347,8 +385,22 @@ export function Dashboard() {
         onDismiss={() => setOverlayDismissed(true)}
       />
 
+      {pending && incident?.patch && incident.review && !overlayDismissed && (
+        <RepairReviewDialog
+          key={incident.review.fingerprint}
+          incident={incident}
+          patch={incident.patch}
+          review={incident.review}
+          error={actionError}
+          busy={deciding}
+          onDecide={handleDecision}
+          onDismiss={() => setOverlayDismissed(true)}
+        />
+      )}
+      {prompt}
+
       <AnimatePresence>
-        {actionError && (
+        {actionError && (!pending || overlayDismissed) && (
           <motion.div
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}

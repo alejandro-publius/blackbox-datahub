@@ -21,9 +21,8 @@ const RESOLVED_STAGES: IncidentState["stage"][] = [
  * Stage-driven overlays:
  *  - ROOT_CAUSE_CONFIRMED (root cause present, no patch yet): dramatic
  *    center-screen RootCauseCard with backdrop — the screenshot moment.
- *    Dismissible; a persistent Repair & Verify button lives in the TopBar.
- *  - REPAIR_GENERATED / REPAIR_TESTING: slim bottom progress strip while the
- *    repair pipeline runs (patch → rebuild → invariants).
+ *    The top bar also offers the draft action.
+ *  - The dashboard owns the consent dialog. Only show progress after approval.
  *  - VERIFIED / WRITEBACK_COMPLETE: bottom-drawer ResolutionCard.
  *  - FAILED: red error banner. NO_INCIDENT: calm all-clear.
  */
@@ -47,7 +46,7 @@ export function IncidentDrawer({
   const showRootCause =
     stage === "ROOT_CAUSE_CONFIRMED" && !!incident.root_cause && !incident.patch;
   const showRepairing =
-    REPAIRING_STAGES.includes(stage) ||
+    (REPAIRING_STAGES.includes(stage) && incident.review?.decision === "approved") ||
     // brief window where repair started but the stage event hasn't landed yet
     (stage === "ROOT_CAUSE_CONFIRMED" && !!incident.patch);
   const showResolution = RESOLVED_STAGES.includes(stage);
@@ -60,6 +59,12 @@ export function IncidentDrawer({
 
   return (
     <>
+      {stage === "DECLINED" && !dismissed && (
+        <div role="status" className="fixed inset-x-4 bottom-4 z-40 mx-auto flex max-w-2xl items-center justify-between gap-4 rounded-xl border border-zinc-700 bg-zinc-900 p-4 text-sm text-zinc-200 shadow-xl">
+          <span>Repair declined. The SQL was not applied. No resolution was sent to DataHub.</span>
+          <button onClick={onDismiss} aria-label="Dismiss" className="px-2 text-lg">×</button>
+        </div>
+      )}
       {/* Root cause — dramatic center overlay */}
       <AnimatePresence>
         {showRootCause && !dismissed && (
@@ -112,7 +117,7 @@ export function IncidentDrawer({
               </span>
               <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-400">
                 {incident.patch
-                  ? `patching ${incident.patch.file} → rebuild → invariant suite`
+                  ? `Testing ${incident.patch.file} in a separate warehouse`
                   : "generating repair…"}
               </span>
             </div>

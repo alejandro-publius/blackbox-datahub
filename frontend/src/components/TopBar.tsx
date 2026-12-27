@@ -16,9 +16,9 @@ export function TopBar({
   onShowOverlay,
 }: {
   stage: IncidentStage | null;
-  /** opens the intake dialog; hidden while an incident is active */
+  /** The operator may start over after a diagnosis becomes stale. */
   onInvestigate?: () => void;
-  /** persistent Repair & Verify while stage === ROOT_CAUSE_CONFIRMED */
+  /** Create a draft for the operator to review. */
   onRepair?: () => void;
   repairing?: boolean;
   onResetDemo: () => void;
@@ -27,21 +27,22 @@ export function TopBar({
   overlayDismissed?: boolean;
   onShowOverlay?: () => void;
 }) {
-  const active = stage !== null && !isTerminalStage(stage);
-  const showInvestigate = onInvestigate && !active;
+  const waiting = stage === "ROOT_CAUSE_CONFIRMED" || stage === "REPAIR_GENERATED";
+  const active = stage !== null && !isTerminalStage(stage) && stage !== "VERIFIED" && !waiting;
+  const showInvestigate = onInvestigate && !active && !repairing && stage !== "REPAIR_GENERATED";
   const showRepair = onRepair && stage === "ROOT_CAUSE_CONFIRMED";
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-4">
+    <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950 px-4 py-2">
       <div className="flex items-baseline gap-3">
         <span className="select-none text-lg font-semibold tracking-[0.14em] text-zinc-100">
           ◼ BLACKBOX
         </span>
         <span className="hidden text-xs text-zinc-400 sm:inline">
-          Autonomous Data Incident Response
+          Data Incident Response
         </span>
       </div>
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-2">
         {active && (
           <span
             className="hidden items-center gap-1.5 font-mono text-[10px] font-semibold tracking-widest text-sky-400 md:inline-flex"
@@ -87,7 +88,7 @@ export function TopBar({
             ) : (
               <Wrench data-icon="inline-start" />
             )}
-            {repairing ? "Repairing…" : "Repair & Verify"}
+            {repairing ? "Drafting…" : "Draft repair"}
           </Button>
         )}
 

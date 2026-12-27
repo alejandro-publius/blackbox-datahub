@@ -61,11 +61,15 @@ export function ResolutionCard({
   const verified =
     allPassed &&
     patch?.status === "verified" &&
-    metricAfter != null &&
+    metricAfter?.status === "ok" &&
+    Number.isFinite(metricAfter.revenue) && metricAfter.revenue > 0 &&
+    Number.isFinite(metricAfter.expected_revenue) && metricAfter.expected_revenue > 0 &&
+    metricAfter.revenue / metricAfter.expected_revenue >= 0.8 &&
+    metricAfter.revenue / metricAfter.expected_revenue <= 1.3 &&
     metricAfter.anomaly_ratio >= 0.8 &&
     metricAfter.anomaly_ratio <= 1.3;
   const resolved =
-    verified && writeback?.status === "complete" && !!writeback.incident_urn;
+    verified && !!gitArtifact?.commit && writeback?.status === "complete" && !!writeback.incident_urn;
 
   return (
     <motion.div

@@ -5,6 +5,8 @@
 #   3. write DATAHUB_GMS_TOKEN into .env (never committed)
 #   4. ingest the demo pipeline metadata + verify a real round-trip
 set -euo pipefail
+umask 077
+export UV_FROZEN=true
 cd "$(dirname "$0")/.."
 
 GMS_URL="${DATAHUB_GMS_URL:-http://localhost:8080}"
