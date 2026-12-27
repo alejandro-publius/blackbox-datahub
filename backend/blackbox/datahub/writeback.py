@@ -1,14 +1,34 @@
 """Write-side DataHub integration: durable incident + remediation context.
 
-Uses OSS-supported GraphQL mutations (raiseIncident / updateIncidentStatus /
-updateDescription / addTags). After a BlackBox run, the DataHub UI shows a real
-resolved incident on the affected assets with the root cause, evidence summary
-and repair reference — institutional memory that outlives the demo."""
+DataHub OSS has no top-level incident(urn:) query (docs/SKILL_VALIDATION.md).
+Read the incidentInfo aspect by URN to check the latest visible state and stage.
+This cannot verify future persistence or UI indexing. Dataset description
+updates are whole-field writes and offer no protection against concurrent edits.
+If a read is unavailable or stale, retain the URN and report a partial write.
+"""
 
 from __future__ import annotations
 
+import re
+
 from ..models import IncidentState, Writeback
+from ..verification import repair_passed
 from .client import _graph
+
+INCIDENT_PREFIX = "[BlackBox] "
+INCIDENT_NOTE_MARKER = "Incident history (BlackBox"
+REMEDIATED_TAG_URN = "urn:li:tag:blackbox-remediated"
+_DESCRIPTION_LIMIT = 9000
+# Match only a whole generated block, including its own leading separator.
+# Earlier versions used exactly this format. Preserve text after the last line.
+_NOTE_BLOCK = re.compile(
+    r"\n\n---\n\n### ⚠️ Incident history \(BlackBox inc_[0-9a-f]{10}\)\n\n"
+    r"- \*\*Root cause:\*\* [^\r\n]*\n"
+    r"- \*\*Field:\*\* `[^`\r\n]*`\n"
+    r"- \*\*Resolution:\*\* patched `[^`\r\n]*`"
+    r"(?: \(branch `[^`\r\n]*`, commit `[^`\r\n]*`\))?\n"
+    r"- \*\*Verification:\*\* [0-9]+/[0-9]+ invariants passed(?=\r?\n|\Z)"
+)
 
 _RAISE = """
 mutation raiseIncident($input: RaiseIncidentInput!) { raiseIncident(input: $input) }
@@ -25,6 +45,34 @@ mutation addTags($input: AddTagsInput!) { addTags(input: $input) }
 """
 
 
+def _ack(result: dict, mutation: str) -> None:
+    """The SDK unwraps GraphQL's data object. Only a literal true acknowledges these mutations."""
+    if not isinstance(result, dict) or result.get(mutation) is not True:
+        raise RuntimeError(f"DataHub did not acknowledge {mutation}")
+
+
+def _incident_urn(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"urn:li:incident:[^\s:]+", value):
+        raise ValueError("DataHub incident URN missing or invalid")
+    return value
+
+
+def _set_status(graph, urn: str, stage: str, message: str) -> None:
+    from datahub.metadata.schema_classes import IncidentInfoClass
+
+    result = graph.execute_graphql(
+        _UPDATE_STATUS,
+        variables={
+            "urn": _incident_urn(urn),
+            "input": {"state": "RESOLVED", "stage": stage, "message": message[:900]},
+        },
+    )
+    _ack(result, "updateIncidentStatus")
+    info = graph.get_aspect(urn, IncidentInfoClass)
+    if not info or info.status.state != "RESOLVED" or info.status.stage != stage:
+        raise RuntimeError(f"incident readback did not confirm RESOLVED/{stage}")
+
+
 def raise_incident(state: IncidentState) -> Writeback:
     """Raise a real ACTIVE incident in DataHub on the root-cause + affected assets."""
     from ..config import settings
@@ -37,18 +85,19 @@ def raise_incident(state: IncidentState) -> Writeback:
     affected = [n.urn for n in state.nodes if n.status in ("affected", "root_cause")]
     resource_urns = list(dict.fromkeys([rc.asset_urn] + affected))
     description = (
+        f"BlackBox incident {state.id}\n\n"
         f"Reported symptom: {state.report_text}\n\n"
         f"Root cause: {rc.summary}\n\n{rc.detail}\n\n"
         f"Blamed field: {rc.field}\n"
         f"Evidence items collected: {len(state.evidence)} "
-        f"(lineage + profiles + baseline comparisons; see BlackBox incident {state.id})."
+        "(lineage + profiles + baseline comparisons)."
     )
     res = _graph().execute_graphql(
         _RAISE,
         variables={
             "input": {
                 "type": "OPERATIONAL",
-                "title": f"[BlackBox] {rc.summary}"[:200],
+                "title": f"{INCIDENT_PREFIX}{rc.summary}"[:200],
                 "description": description[:4500],
                 "resourceUrns": resource_urns,
                 "priority": "CRITICAL",
@@ -60,11 +109,11 @@ def raise_incident(state: IncidentState) -> Writeback:
             }
         },
     )
-    incident_urn = res.get("raiseIncident")
+    incident_urn = _incident_urn(res.get("raiseIncident") if isinstance(res, dict) else None)
     return Writeback(
         incident_urn=incident_urn,
         status="raised",
-        detail=f"ACTIVE incident raised in DataHub on {len(resource_urns)} asset(s)",
+        detail=f"DataHub acknowledged an ACTIVE incident request on {len(resource_urns)} asset(s)",
     )
 
 
@@ -73,9 +122,14 @@ def resolve_incident(state: IncidentState) -> Writeback:
     and leave durable context on the root-cause dataset."""
     from ..config import settings
 
-    if settings.blackbox_disable_datahub:
-        raise RuntimeError("DataHub is unavailable (metadata service unreachable)")
     wb = state.writeback
+    if settings.blackbox_disable_datahub or not repair_passed(state.tests_after, state.metric_after):
+        urn = wb.incident_urn if wb else None
+        return Writeback(
+            incident_urn=urn,
+            status="partial" if urn else "failed",
+            detail="DataHub is disabled" if settings.blackbox_disable_datahub else "Repair is unverified",
+        )
     if wb is None or not wb.incident_urn:
         wb = raise_incident(state)
         state.writeback = wb  # keep the urn even if a later step fails
@@ -92,18 +146,12 @@ def resolve_incident(state: IncidentState) -> Writeback:
     ]
     message = " | ".join(p for p in message_parts if p)
     try:
-        _graph().execute_graphql(
-            _UPDATE_STATUS,
-            variables={
-                "urn": wb.incident_urn,
-                "input": {"state": "RESOLVED", "stage": "FIXED", "message": message[:900]},
-            },
-        )
+        _set_status(_graph(), wb.incident_urn, "FIXED", message)
     except Exception as e:
         return Writeback(
             incident_urn=wb.incident_urn,
             status="partial",
-            detail=f"incident raised but status update failed: {e}",
+            detail=f"incident status update unconfirmed: {e}",
         )
 
     # Institutional memory on the root-cause dataset. A failure here must not undo
@@ -114,7 +162,7 @@ def resolve_incident(state: IncidentState) -> Writeback:
     failed = []
     try:
         _append_incident_note(state)
-        extras.append("remediation note appended to dataset docs")
+        extras.append("remediation note confirmed in dataset docs")
     except Exception as e:
         failed.append(f"docs note FAILED ({type(e).__name__}: {e})")
     try:
@@ -135,31 +183,50 @@ mutation updateDescription($input: DescriptionUpdateInput!) { updateDescription(
 """
 
 
+def _write_description(graph, urn: str, description: str) -> None:
+    from .client import get_dataset
+
+    if len(description) > _DESCRIPTION_LIMIT:
+        raise ValueError("description would exceed the limit, leaving it untouched")
+    result = graph.execute_graphql(
+        _UPDATE_DESCRIPTION, variables={"input": {"resourceUrn": urn, "description": description}}
+    )
+    _ack(result, "updateDescription")
+    if (get_dataset(urn)["description"] or "") != description:
+        raise RuntimeError("dataset description did not match on readback")
+
+
 def _append_incident_note(state: IncidentState) -> None:
     from .client import get_dataset
 
     rc = state.root_cause
-    assert rc is not None
+    if rc is None or state.tests_after is None:
+        raise ValueError("missing root cause or verification report")
     current = get_dataset(rc.asset_urn)
-    existing = current.get("description") or ""
+    existing = current["description"] or ""
     git = state.git_artifact
+    # One line per field keeps the generated block distinguishable from adjacent human text.
+    header = f"\n\n---\n\n### ⚠️ {INCIDENT_NOTE_MARKER} {state.id})\n\n"
     note = (
-        f"\n\n---\n\n### ⚠️ Incident history (BlackBox {state.id})\n\n"
-        f"- **Root cause:** {rc.summary}\n"
+        header + f"- **Root cause:** {' '.join(rc.summary.splitlines())}\n"
         f"- **Field:** `{rc.field}`\n"
         f"- **Resolution:** patched `{state.patch.file if state.patch else 'n/a'}`"
         + (f" (branch `{git.branch}`, commit `{git.commit[:10]}`)" if git else "")
         + "\n"
         f"- **Verification:** {state.tests_after.passed}/{state.tests_after.total} invariants passed"
-        if state.tests_after
-        else ""
     )
-    if f"BlackBox {state.id}" in existing:
+    if not _NOTE_BLOCK.fullmatch(note):
+        raise ValueError("cannot safely delimit the incident note")
+    if any(block.group() == note for block in _NOTE_BLOCK.finditer(existing)):
         return
-    _graph().execute_graphql(
-        _UPDATE_DESCRIPTION,
-        variables={"input": {"resourceUrn": rc.asset_urn, "description": (existing + note)[:9000]}},
-    )
+    if header in existing:
+        raise ValueError("existing incident note differs, leaving it untouched")
+    _write_description(_graph(), rc.asset_urn, existing + note)
+
+
+def _has_tag(graph, urn: str) -> bool:
+    tags = graph.get_tags(urn)
+    return tags is not None and any(item.tag == REMEDIATED_TAG_URN for item in tags.tags)
 
 
 def _tag_remediated(state: IncidentState) -> None:
@@ -167,19 +234,25 @@ def _tag_remediated(state: IncidentState) -> None:
     from datahub.emitter.mcp import MetadataChangeProposalWrapper
 
     rc = state.root_cause
-    assert rc is not None
-    tag_urn = "urn:li:tag:blackbox-remediated"
+    if rc is None:
+        raise ValueError("missing root cause")
     graph = _graph()
-    graph.emit(
-        MetadataChangeProposalWrapper(
-            entityUrn=tag_urn,
-            aspect=models.TagPropertiesClass(
-                name="blackbox-remediated",
-                description="Asset was involved in an incident remediated by BlackBox.",
-            ),
+    if _has_tag(graph, rc.asset_urn):
+        return
+    if graph.get_aspect(REMEDIATED_TAG_URN, models.TagPropertiesClass) is None:
+        graph.emit(
+            MetadataChangeProposalWrapper(
+                entityUrn=REMEDIATED_TAG_URN,
+                aspect=models.TagPropertiesClass(
+                    name="blackbox-remediated",
+                    description="Asset was involved in an incident remediated by BlackBox.",
+                ),
+            )
         )
-    )
-    graph.execute_graphql(
+    result = graph.execute_graphql(
         _ADD_TAGS,
-        variables={"input": {"tagUrns": [tag_urn], "resourceUrn": rc.asset_urn}},
+        variables={"input": {"tagUrns": [REMEDIATED_TAG_URN], "resourceUrn": rc.asset_urn}},
     )
+    _ack(result, "addTags")
+    if not _has_tag(graph, rc.asset_urn):
+        raise RuntimeError("remediation tag missing on readback")

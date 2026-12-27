@@ -14,6 +14,7 @@ Offline: the warehouse and DataHub are replaced with stubs.
 
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 
 import pytest
 
@@ -136,7 +137,10 @@ class _FakeGraph:
 
     def execute_graphql(self, query, variables=None):
         self.queries.append(query)
-        return {}
+        return {"updateIncidentStatus": True} if "updateIncidentStatus" in query else {}
+
+    def get_aspect(self, urn, aspect_type):
+        return SimpleNamespace(status=SimpleNamespace(state="RESOLVED", stage="FIXED"))
 
 
 def _raise(exc):
