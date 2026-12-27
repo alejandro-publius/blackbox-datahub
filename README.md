@@ -1,29 +1,21 @@
-# ◼ BlackBox — Autonomous Data Incident Response
-🏆 BlackBox won the **Grand Prize** at the Build with DataHub Agent Hackathon in September 2026, out of 600+ projects — [DataHub's write-up](https://datahub.com/blog/meet-the-winners-of-build-with-datahub-the-agent-hackathon/) · [Devpost project page](https://devpost.com/software/project-blackbox)
+# BlackBox
 
-> ### Evidence-gated autonomous recovery for data incidents.
->
-> **Claude decides what to investigate; deterministic tools decide what is true.**
->
-> Tell BlackBox what looks wrong. It reads DataHub's context graph, *proves* the root cause against a machine-enforced evidence gate, repairs the pipeline, executes and verifies the fix against the full invariant suite, opens a real pull request, and writes the resolution back into DataHub.
->
-> `READ → PROVE → ACT → VERIFY → WRITE`
+BlackBox traces data errors through DataHub and tests SQL repairs before opening a pull request.
+
+**[Grand Prize, Build with DataHub 2026](https://datahub.com/blog/meet-the-winners-of-build-with-datahub-the-agent-hackathon/)** · [Devpost](https://devpost.com/software/project-blackbox)
+
+In a synthetic payments pipeline, a new provider sent cents where the warehouse expected dollars. BlackBox identified the provider and adjusted only its rows. Reported revenue fell from **$2,737,323.50** to **$27,373.23**, and passing checks went from **25/32 to 32/32**.
+
+**[Review the agent’s SQL fix and before/after results](https://github.com/alejandro-publius/blackbox-datahub/pull/1)** · [Run the local checks](#verify-locally) · [Start the live demo](#quickstart)
 
 [![CI](https://github.com/alejandro-publius/blackbox-datahub/actions/workflows/ci.yml/badge.svg)](https://github.com/alejandro-publius/blackbox-datahub/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![DataHub OSS](https://img.shields.io/badge/DataHub-OSS%20v1.7.0-1890ff)](https://datahubproject.io/)
-[![MCP Server](https://img.shields.io/badge/DataHub-MCP%20Server-6f42c1)](https://docs.datahub.com/docs/features/feature-guides/mcp)
-[![Invariants](https://img.shields.io/badge/invariants-32%2F32%20after%20repair-brightgreen)](evals/results/)
-[![Eval](https://img.shields.io/badge/flagship%20eval-11%2F11%20checks-brightgreen)](evals/results/run_0007.json)
-
-Built for **[Build with DataHub: The Agent Hackathon](https://datahub.devpost.com)** · Submitted challenge: **Agents That Do Real Work** · Also demonstrates: **Metadata-Aware Code Generation & Development**
-
-The worst data incidents don't crash anything. A payment provider quietly starts reporting `amount` in cents instead of dollars. Every schema still validates. Every job stays green. The executive revenue dashboard is wrong by 100× — and nobody notices for days.
-
-BlackBox is given one plain-English sentence — *"Revenue just jumped roughly 100×. Is this real?"* — and takes it from there.
 
 ![Root cause confirmed](docs/screenshots/03-rootcause.png)
+
+<details>
+<summary>Follow the investigation from alert to resolution</summary>
 
 <p align="center">
   <img src="docs/screenshots/01-intake.png" alt="Command center with the anomalous KPI" width="49%">
@@ -35,9 +27,11 @@ BlackBox is given one plain-English sentence — *"Revenue just jumped roughly 1
 </p>
 <p align="center"><sub><b>Top:</b> anomalous KPI at 93.3× · live lineage traversal &nbsp;|&nbsp; <b>Bottom:</b> verified repair (32/32, real diff, git branch) · the incident BlackBox raised in DataHub</sub></p>
 
+</details>
+
 ## See it work
 
-One autonomous run, [graded on 11 machine-checked criteria](evals/results/run_0007.json) — all passed, 13 turns, 24 tool calls, ~180 s:
+The [DataHub-enabled trial in run 7](evals/results/run_0007.json) passed all 11 incident checks in 13 turns and 24 tool calls. The same run also tested the agent with DataHub disabled. [Compare the two trials](#what-changed-without-datahub).
 
 | | |
 |---|---|
@@ -45,34 +39,27 @@ One autonomous run, [graded on 11 machine-checked criteria](evals/results/run_00
 | Root cause found | `raw.raw_orders.amount` — `cloudpay_v2` migration emitting **integer cents**, violating the documented contract |
 | Distractor rejected | stale FX feed eliminated quantitatively (max effect ~1.27×, two orders of magnitude too small) |
 | Repair | provider-scoped `CASE WHEN` normalization in `stg_orders.sql`, written by the agent |
-| Verification | **32/32** invariants green; KPI **restored to 0.93×**, within 1% of the committed healthy baseline |
+| Verification | **32/32** checks passed. Revenue reached **0.93×** the rolling estimate and was within 1% of the healthy baseline. |
 | Writeback | DataHub incident `RESOLVED / FIXED` + docs note + tag → `WRITEBACK_COMPLETE` |
-| Engineering artifact | **[a real pull request the agent opened itself →](https://github.com/alejandro-publius/blackbox-datahub/pull/1)** |
 
-> ### 🔎 The receipt: [PR #1](https://github.com/alejandro-publius/blackbox-datahub/pull/1) — opened by BlackBox, left open for judges
->
-> Not a mock-up and not hand-assembled: an incident run reached `VERIFIED`, and the verified-repair path pushed `blackbox/fix-inc_17b054bc01` and opened that PR. The body is rendered **only** from recorded evidence — autonomous-authorship and synthetic-fixture disclosures, the blamed DataHub asset and field, the DataHub evidence census, quantitative tables from the cited profiles, the real unified diff, the before/after KPI, and 32/32 invariants. Read it the way you would review any machine-authored change.
+The 93.3× alert compares revenue with a [28-day median](pipeline/transforms/exec_revenue_metric.sql). The 100× conversion error compares the affected amounts with the correct amounts for the same orders.
 
-**Inspect the actual run, no install required:** [`examples/sample-incident/`](examples/sample-incident/) — unedited incident state, full agent transcript, the real patch, and the agent's final report. Every eval run and its artifacts: [`evals/results/`](evals/results/).
+[Explore a recorded incident](examples/sample-incident/) with its transcript, patch and final report, or [compare evaluation runs](evals/results/).
 
 ## Why trust the agent?
 
-Anyone can get an LLM to *say* it found a root cause. The design question is what happens when it's wrong — so every way this could produce a confident falsehood has a structural defense that does not depend on the model behaving well.
+Claude chooses what to investigate. Code checks the evidence, restricts which files can change and runs the repaired pipeline.
 
 | Failure mode | Structural defense | Proof |
 |---|---|---|
 | The model invents a plausible root cause | `confirm_root_cause` is **rejected** unless the agent cites DataHub lineage/metadata evidence *and* quantitative evidence that actually references the blamed asset and field | [`tests/test_engine.py`](tests/test_engine.py) · rejection paths unit-tested |
 | It declares healthy data broken | `NO_INCIDENT` is itself evidence-gated; a healthy-fixture control run must not invent an incident | `control_no_incident` eval — [`evals/results/`](evals/results/) |
-| It makes the headline KPI look right by corrupting history | Repair must pass the **entire** invariant suite (incl. historical immutability) *and* land the KPI within 1% of the committed baseline | `bad_repair_rejected` eval: a naive blanket `/100` is caught |
+| It makes the headline KPI look right by corrupting history | The pipeline checks historical data as well as current revenue. The seeded evaluation also checks the fixed value against the healthy baseline (1% tolerance). | `bad_repair_rejected` eval: a naive blanket `/100` is caught |
 | A prior run leaks the answer via DataHub writeback | Reset **scrubs BlackBox-written DataHub state**; the eval harness hard-fails on contamination | [`datahub/reset.py`](backend/blackbox/datahub/reset.py) · [`evals/harness.py`](evals/harness.py) |
 | The "repair" is merely plausible text | The real transform file is modified, the warehouse is **rebuilt**, and the diff is computed by `difflib` from disk | real patch in [`examples/sample-incident/repair.patch`](examples/sample-incident/repair.patch) |
 | Remote publication fails | PR creation runs strictly **after** verification and is non-gating; failure is recorded as evidence | [`tests/test_repair_pr.py`](tests/test_repair_pr.py) |
 
-The LLM is never the final judge of a fact, a root cause, a repair's correctness, or an evaluation result.
-
 ### Safety envelope
-
-**The model controls investigative strategy. The system controls its authority.** Every constraint below is enforced in code, not prompting:
 
 | The agent cannot… | Enforced by |
 |---|---|
@@ -81,7 +68,7 @@ The LLM is never the final judge of a fact, a root cause, a repair's correctness
 | Touch anything outside `pipeline/transforms/*.sql` | [`repair.py::_resolve_transform`](backend/blackbox/repair.py) — path-resolved allowlist |
 | Pass off a repair it did not execute — the patch is written to the real transform and the warehouse is rebuilt | [`repair.py::verify_repair`](backend/blackbox/repair.py) |
 | Leave an unverified repair on disk — abandoned/failed patches are reverted and the warehouse rebuilt | [`investigator.py::_cleanup_unverified_patch`](backend/blackbox/agent/investigator.py) |
-| Declare success on a partial fix — requires the **complete** invariant suite green **and** the KPI inside the acceptance band | `verify_repair`: `report.failed == 0` and `0.8 ≤ ratio ≤ 1.3` |
+| Declare success on a partial fix — requires the **complete** invariant suite green **and** the KPI inside the acceptance band | [`verify_repair`](backend/blackbox/repair.py) checks the invariant report and requires `0.8 ≤ ratio ≤ 1.3` |
 | Hide a plausible-but-wrong fix — a blanket `/100` is caught by historical-immutability invariants | `bad_repair_rejected` eval, [`evals/results/`](evals/results/) |
 | Turn a verified repair into a failure via publication — PR creation runs strictly after `VERIFIED` and is non-gating | [`repair.py::publish_repair_pr`](backend/blackbox/repair.py) · [tests](tests/test_repair_pr.py) |
 | Push anywhere but `blackbox/fix-*` on `origin` | `FIX_BRANCH_PREFIX` guard in `repair.py` |
@@ -177,7 +164,16 @@ Deep version — state machine, evidence-gating internals, verification loop: **
 
 **Two transports, one graph.** DataHub's context graph is reachable both through the interoperable **MCP Server** and through the **Agent Context Kit**'s embedded Python path; reads try MCP → ACK → GraphQL and each fact records the transport that produced it (`EvidenceItem.transport`, visible in [`examples/sample-incident/`](examples/sample-incident/)). That is provenance for the reader, **not** a claim of independent corroboration — every transport ultimately reads the same DataHub instance. The kit's Cloud-gated tools (`ask_datahub_chat`, document search) are deliberately unused; this targets OSS/Core, and a test enforces it.
 
-**The honest ablation.** `BLACKBOX_DISABLE_DATAHUB=true` disables the DataHub tools *and* writeback, and relaxes the confirm gate so the test isn't circular. Measured result: on this 5-transform fixture the ablated agent can still brute-force a correct diagnosis by reading transform files. We report that instead of claiming helplessness. What it loses is what matters at scale — the topology map (unworkable across thousands of models), the documented contract that makes the violation *provable*, every DataHub-grounded citation, and any durable record of the incident.
+### What changed without DataHub?
+
+[Run 7](evals/results/run_0007.json) tested the same synthetic incident once in each configuration.
+
+| Configuration | Found the cause | Tool calls | Final stage |
+| --- | --- | ---: | --- |
+| DataHub enabled | Yes | 24 | `WRITEBACK_COMPLETE` |
+| DataHub disabled | Yes | 32 | `VERIFIED` |
+
+With `BLACKBOX_DISABLE_DATAHUB=true`, the agent could read all five transforms. The harness also relaxed the DataHub citation requirement and disabled writeback. Both trials found the bug. A single pair with different evidence requirements cannot establish how often DataHub helps or how it affects cost on a larger warehouse.
 
 ### Contributed back to DataHub OSS
 
@@ -208,7 +204,7 @@ Verify without the UI:
 
 ```bash
 make test                        # 32 pipeline invariants (incident mode fails exactly 7 — by design)
-uv run pytest tests/             # 68 unit tests: evidence gates, repair/PR, ACK, tracing
+uv run pytest tests/             # unit tests for evidence gates, repair/PR, ACK, tracing
 uv run python scripts/vertical_slice.py   # full autonomous run in the terminal
 uv run python scripts/demo_drill.py       # Playwright drill of the whole judge flow
 make evals                       # eval battery (see evals/README.md)
@@ -219,9 +215,9 @@ make evals                       # eval battery (see evals/README.md)
 A deterministic harness, graded entirely by code — never by an LLM judging itself:
 
 - **Seeded incident** — 11 machine-checked criteria including that the repair restores the committed baseline to within 1%, is scoped to the defective cohort, and touches exactly one file.
-- **No-incident control** — healthy data must *not* produce an invented incident (false-positive guard).
-- **Bad-repair rejection** — a naive blanket `/100` is caught by historical-immutability invariants, proving the verification gate has teeth.
-- **DataHub ablation** — measures what the metadata graph actually contributes.
+- **No-incident control** — on healthy data, [run 8](evals/results/run_0008.json) ended with an API error. [Run 9](evals/results/run_0009.json) concluded `NO_INCIDENT` and left the transforms unchanged.
+- **Bad-repair rejection** — applying `/100` to all providers [failed 11 of 32 checks](evals/results/run_0008.json), including ones that protect historical data.
+- **DataHub ablation** — [compare the recorded trials](#what-changed-without-datahub) with and without metadata tools.
 
 An independent adversarial review of the methodology ran during development; its critical findings — a writeback note that could contaminate later runs, and a circular ablation — were fixed. The harness now scrubs BlackBox-written DataHub state before every scenario and **hard-fails on contamination**. Details: [`evals/README.md`](evals/README.md) · results: [`evals/results/`](evals/results/).
 
@@ -257,31 +253,23 @@ Off by default and genuinely optional: with the flag unset no tracing package is
 
 Every push runs backend unit tests, the healthy fixture's 32/32 invariants, frontend lint + build, and a secrets scan — all deterministic, no API key or live DataHub required, so the checks also pass on a fork ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-## For judges
+<a id="for-judges"></a>
 
-**45-second path:** [the screenshots](#-blackbox--autonomous-data-incident-response) → [the actual result](#see-it-work) → [why trust it + safety envelope](#why-trust-the-agent) → **[the PR the agent opened](https://github.com/alejandro-publius/blackbox-datahub/pull/1)** → [adversarial evals](#evals) → **`make judge-check`** (below) → [DataHub usage + writeback](#how-datahub-is-used) → [upstream OSS contributions](#contributed-back-to-datahub-oss).
+## Verify locally
 
-**Verify it yourself in one command — no API key, no DataHub, no network service:**
+In a clean clone with [uv](https://docs.astral.sh/uv/), Python 3.11+, Node 20.9+ and npm, install the dependencies, then run the checks.
 
 ```bash
+make setup
 make judge-check
 ```
 
-Runs the same deterministic evidence CI runs — backend unit tests, the healthy fixture at 32/32 invariants, frontend lint + production build, and a tracked-secret scan — then restores the demo's incident fixture. It never runs a live agent, touches a remote, or opens a PR. (The full autonomous demo needs an Anthropic key and DataHub; see [Quickstart](#quickstart).)
-
-```
-BLACKBOX JUDGE CHECK
-backend:               PASS — 68 tests
-healthy pipeline:      PASS — 32/32
-frontend lint/build:   PASS — clean
-secrets:               PASS — none tracked, .env ignored
-No API key, live DataHub, GitHub token or Phoenix used. No remote touched.
-```
+Expect all 32 checks on the healthy pipeline to pass. The command also runs backend tests, checks the frontend build and scans tracked files for secrets. It restores the demo incident data at the end. You can run these checks without an Anthropic key or a live DataHub instance. The [live demo](#quickstart) requires both.
 
 | | |
 |---|---|
-| **Proof every claim here is real** | [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) — every gate with runnable evidence + stated limitations |
-| **A real run, unedited** | [`examples/sample-incident/`](examples/sample-incident/) |
+| **Acceptance checks and limitations** | [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md) — every gate with runnable evidence + stated limitations |
+| **Recorded incident** | [`examples/sample-incident/`](examples/sample-incident/) |
 | **Eval results + artifacts** | [`evals/results/`](evals/results/) |
 | **Deep architecture** | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | **Self-assessment vs. rubric** | [`docs/JUDGE_SCORECARD.md`](docs/JUDGE_SCORECARD.md) — weaknesses included |
