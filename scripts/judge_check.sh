@@ -3,10 +3,17 @@
 #
 # Needs NO Anthropic key, NO live DataHub, NO GitHub token, NO Phoenix, and no
 # network beyond the package installs the project already requires. It never
-# runs a live agent, never touches a git remote, never opens a PR, and restores
-# the demo's incident fixture on the way out so the tree is left as it was found.
+# runs a live agent, never touches a git remote, and never opens a PR.
+# Build the healthy fixture away from the current operator's demo.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/blackbox-check.XXXXXXXX") || exit 1
+trap 'rm -rf -- "$work"' EXIT
+export BLACKBOX_TRACING=false BLACKBOX_CREATE_PR=false ANTHROPIC_API_KEY=""
+export UV_FROZEN=true NEXT_TELEMETRY_DISABLED=1
+export WAREHOUSE_PATH="$work/data/warehouse/blackbox.duckdb"
+export METRIC_SNAPSHOT_PATH="$work/data/warehouse/metric_snapshot.json"
+export INCIDENTS_DIR="$work/incidents"
 
 pass=0; fail=0
 declare -a LINES
@@ -21,8 +28,21 @@ echo
 # ── 1. backend unit tests ───────────────────────────────────────────────────
 # tests/ opens the warehouse read-only, so build the HEALTHY fixture first.
 echo "① building the healthy fixture (deterministic, seed-pinned) …"
-if uv run python pipeline/generate_sources.py --mode healthy >/dev/null 2>&1 \
-   && uv run python pipeline/run.py >/dev/null 2>&1; then
+if uv run python - "$work" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+from pipeline.generate_sources import generate
+from pipeline.run import build
+
+root = Path(sys.argv[1])
+sources, warehouse = root / "data/sources", root / "data/warehouse"
+for folder in ("pipeline/baselines", "pipeline/invariants"):
+    shutil.copytree(folder, root / folder)
+generate("healthy", sources, warehouse)
+build(sources, warehouse)
+PY
+then
   fixture_ok=1
 else
   fixture_ok=0
@@ -32,10 +52,11 @@ echo "② backend unit tests …"
 # pyproject already sets addopts="-q", so an extra -q suppresses the summary
 # line entirely. Count from the junit report instead of parsing prose.
 if [ "$fixture_ok" = "1" ] \
-   && out=$(uv run pytest tests/ -p no:warnings --junitxml=/tmp/bb-unit.xml 2>&1); then
-  read -r u_total u_bad <<<"$(uv run python - <<'PY'
+   && out=$(uv run pytest tests/ -p no:warnings --junitxml="$work/unit.xml" 2>&1); then
+  read -r u_total u_bad <<<"$(uv run python - "$work/unit.xml" <<'PY'
+import sys
 import xml.etree.ElementTree as ET
-r = ET.parse("/tmp/bb-unit.xml").getroot()
+r = ET.parse(sys.argv[1]).getroot()
 s = r if r.tag == "testsuite" else r.find("testsuite")
 print(int(s.get("tests",0)), int(s.get("failures",0))+int(s.get("errors",0)))
 PY
@@ -49,10 +70,11 @@ fi
 # ── 2. invariants on the healthy fixture: must be exactly N/N ───────────────
 echo "③ pipeline invariants on the healthy fixture …"
 if [ "$fixture_ok" = "1" ] \
-   && uv run pytest pipeline/invariants -q -p no:warnings --junitxml=/tmp/bb-inv.xml >/dev/null 2>&1; then
-  read -r total bad skipped <<<"$(uv run python - <<'PY'
+   && uv run pytest "$work/pipeline/invariants" -q -p no:warnings --junitxml="$work/inv.xml" >/dev/null 2>&1; then
+  read -r total bad skipped <<<"$(uv run python - "$work/inv.xml" <<'PY'
+import sys
 import xml.etree.ElementTree as ET
-r = ET.parse("/tmp/bb-inv.xml").getroot()
+r = ET.parse(sys.argv[1]).getroot()
 s = r if r.tag == "testsuite" else r.find("testsuite")
 print(int(s.get("tests",0)),
       int(s.get("failures",0))+int(s.get("errors",0)),
@@ -92,11 +114,6 @@ if [ -z "$hits" ] && [ "$env_tracked" = "0" ]; then
 else
   step "secrets:" "FOUND: ${hits:-.env is tracked}" FAIL
 fi
-
-# ── restore the demo's ground state (incident fixture) ──────────────────────
-echo "⑥ restoring the incident fixture …"
-uv run python pipeline/generate_sources.py --mode incident >/dev/null 2>&1
-uv run python pipeline/run.py >/dev/null 2>&1
 
 echo
 echo "BLACKBOX JUDGE CHECK"

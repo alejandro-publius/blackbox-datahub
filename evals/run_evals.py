@@ -99,11 +99,18 @@ def _run_one(name: str, trial: int, disable_datahub: bool, out_path: Path, timeo
         return synthetic(f"error: could not check transforms: {exc}")
     if out_path.exists():
         return synthetic("error: worker output already exists")
+    incidents = harness.trial_incidents(out_path)
+    if incidents.exists() or incidents.is_symlink():
+        return synthetic("error: worker evidence directory already exists")
 
     def interrupted(reason: str) -> dict:
         try:
-            if not harness.git_transforms_unchanged():
-                harness.restore_environment()
+            if harness.fixture_marker(incidents).is_file() or not harness.git_transforms_unchanged():
+                # The parent recovers only local state. It cannot confirm which
+                # external writes an interrupted live worker completed.
+                if not disable_datahub:
+                    reason += " (DataHub cleanup unconfirmed)"
+                harness.restore_environment(incidents=incidents)
         except Exception as exc:
             reason += f" (fixture cleanup failed: {exc})"
         return synthetic(f"error: {reason}")

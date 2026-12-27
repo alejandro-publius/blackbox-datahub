@@ -41,6 +41,8 @@ class Outcome:
     notes: list[str] = dataclasses.field(default_factory=list)
     details: dict[str, Any] = dataclasses.field(default_factory=dict)
     incident_id: str | None = None
+    # An incomplete trial can still have useful turn counts and a failure record.
+    ungraded_error: str | None = None
 
 
 @dataclasses.dataclass
@@ -74,6 +76,11 @@ def _run(cmd: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
 def trial_incidents(result_path: Path) -> Path:
     """Keep each worker's evidence beside its output, separate from the live app."""
     return result_path.absolute().with_suffix(".incidents")
+
+
+def fixture_marker(incidents: Path) -> Path:
+    """A worker may change generated data even when it never changes SQL."""
+    return incidents / ".fixture-in-progress"
 
 
 def git_transforms_unchanged() -> bool:
@@ -114,18 +121,38 @@ def reset_environment(mode: str, *, datahub: bool = False) -> None:
         raise ValueError(f"unknown fixture mode {mode!r}")
     if not git_transforms_unchanged():
         raise RuntimeError("pipeline/transforms/ has local changes or backups, refusing to overwrite")
-    _rebuild(mode, datahub=datahub)
+    # Signal ownership only after preflight, immediately before regeneration.
+    # The orchestrator can still see this marker if it has to kill the worker.
+    marker = fixture_marker(INCIDENTS_DIR)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch(exist_ok=False)
+    try:
+        _rebuild(mode, datahub=datahub)
+    except Exception as setup:
+        # Setup may have built a healthy warehouse before a DataHub check failed.
+        # Restore only local data. Never repeat a failed or contaminated remote reset.
+        try:
+            if not git_transforms_unchanged():
+                # No proposal can have been installed during setup.
+                raise RuntimeError("transform edits appeared during setup, preserving them")
+            _rebuild("incident", datahub=False)
+            marker.unlink(missing_ok=True)
+        except Exception as cleanup:
+            raise RuntimeError(f"{setup} (fixture cleanup failed: {cleanup})") from setup
+        raise
 
 
-def restore_environment(*, datahub: bool = False) -> None:
-    """Restore only after a clean start. Keep staged edits and unexpected new files."""
+def restore_environment(*, datahub: bool = False, incidents: Path | None = None) -> None:
+    """Only the worker's own recorded installation can be rolled back."""
     if not git_transforms_unchanged():
-        _run(["git", "restore", "--worktree", "--", "pipeline/transforms/"])
-        for backup in TRANSFORMS_DIR.glob("*.sql.orig"):
-            backup.unlink()
+        from blackbox.repair import restore_demo_transform
+        from blackbox.store import IncidentStore
+
+        restore_demo_transform(IncidentStore(incidents or INCIDENTS_DIR))
         if not git_transforms_unchanged():
             raise RuntimeError("unexpected changes remain in pipeline/transforms/")
     _rebuild("incident", datahub=datahub)
+    fixture_marker(incidents or INCIDENTS_DIR).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +223,9 @@ def run_scenario(scenario: "Scenario") -> ScenarioResult:
         if not isinstance(reported, Outcome):
             raise TypeError("scenario did not return an Outcome")
         outcome = reported
-        status = grade_checks(outcome.checks)
+        status = (
+            f"error: {outcome.ungraded_error}" if outcome.ungraded_error else grade_checks(outcome.checks)
+        )
     except Exception as e:
         outcome.details["traceback"] = traceback.format_exc()[-4000:]
         status = f"error: {type(e).__name__}: {e}"

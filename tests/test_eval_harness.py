@@ -14,7 +14,7 @@ import pytest
 
 from blackbox.config import Settings, settings
 from blackbox.datahub import client, reset
-from evals import harness, run_evals, run_one
+from evals import harness, run_evals, run_one, scenarios
 from evals.scenarios import SCENARIOS
 
 OFFLINE = "bad_repair_rejected"
@@ -89,6 +89,63 @@ def test_offline_reset_and_restore_never_contact_datahub(fixture_repo, monkeypat
     assert incident.read_text() == "leave this alone"
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("api_outage", "error: ablation interrupted"),
+        ("missing_transcript", "error: ablation has no recorded model turns"),
+        ("metadata", "error: DataHub activity"),
+        ("incident_raised", "error: DataHub activity"),
+        ("inconclusive", "failed"),
+        ("false_all_clear", "failed"),
+        ("blocked_write", "passed"),
+    ],
+)
+def test_ablation_grades_only_observed_behavior(fixture_repo, monkeypatch, case, expected):
+    from blackbox.agent import investigator
+    from blackbox.models import EvidenceItem, IncidentStage, IncidentState, Writeback
+
+    monkeypatch.setattr(settings, "blackbox_disable_datahub", True)
+    monkeypatch.setattr(settings, "anthropic_api_key", "test-placeholder")
+    final = IncidentState(report_text="test", stage=IncidentStage.VERIFIED)
+    transcript = [{"stop_reason": "tool_use"}, {"tool_result_for": "get_metric_history"}]
+    if case == "api_outage":
+        final.stage = IncidentStage.FAILED
+        final.error = "APIConnectionError: provider unreachable on turn two"
+        transcript.append({"fatal": final.error})
+    elif case == "inconclusive":
+        final.stage = IncidentStage.FAILED
+        final.error = "investigation phase ended without reaching a verified terminal state"
+    elif case == "false_all_clear":
+        final.stage = IncidentStage.NO_INCIDENT
+    elif case == "incident_raised":
+        final.writeback = Writeback(status="raised", incident_urn="urn:li:incident:fixture")
+    elif case in ("metadata", "blocked_write"):
+        kind = "metadata" if case == "metadata" else "writeback"
+        final.evidence.append(EvidenceItem(source="datahub", kind=kind, title=case, detail=case))
+        if case == "blocked_write":
+            final.writeback = Writeback(status="failed", detail="DataHub is disabled")
+
+    def simulate(*args, **kwargs):
+        if case != "missing_transcript":
+            path = harness.INCIDENTS_DIR / f"{final.id}.transcript.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in transcript))
+        return final
+
+    monkeypatch.setattr(scenarios, "_new_incident", lambda _: (None, final))
+    monkeypatch.setattr(investigator, "run_investigation", simulate)
+    result = harness.run_scenario(SCENARIOS["datahub_ablation"])
+    assert result.status.startswith(expected)
+    assert result.metrics["ablated_datahub_evidence_count"] == int(case == "metadata")
+    assert result.metrics["turns"] == int(case != "missing_transcript")
+    if expected.startswith("error:"):
+        assert not result.checks
+    elif case == "inconclusive":
+        assert not result.checks["investigation_completed"]
+    elif case == "false_all_clear":
+        assert not result.checks["no_false_all_clear"]
+
+
 @pytest.mark.parametrize("change", ["staged", "unstaged", "untracked", "backup"])
 def test_local_transform_edits_survive_every_entrypoint(fixture_repo, monkeypatch, change):
     path = fixture_repo.sql
@@ -119,13 +176,47 @@ def test_missing_prerequisites_skip_before_setup(fixture_repo, monkeypatch):
 
 
 def test_contaminated_live_arm_is_an_error(fixture_repo, monkeypatch):
+    resets = []
     monkeypatch.setattr(settings, "anthropic_api_key", "test-placeholder")
     monkeypatch.setattr(client, "ping", lambda: True)
-    monkeypatch.setattr(reset, "reset_blackbox_state", lambda: None)
+    monkeypatch.setattr(reset, "reset_blackbox_state", lambda: resets.append("reset"))
     monkeypatch.setattr(reset, "contamination_report", lambda: ["old incident"])
-    scenario = replace(SCENARIOS[REPEAT], runner=_no_call)
+    scenario = replace(SCENARIOS["control_no_incident"], runner=_no_call)
     result = harness.run_scenario(scenario)
     assert result.status.startswith("error: fixture reset failed: DataHub contamination")
+    assert resets == ["reset"]  # Do not retry a contaminated reset on the remote service.
+    assert fixture_repo.pipeline == [
+        ["pipeline/generate_sources.py", "--mode", "healthy"],
+        ["pipeline/run.py"],
+        ["pipeline/generate_sources.py", "--mode", "incident"],
+        ["pipeline/run.py"],
+    ]
+    assert not harness.fixture_marker(harness.INCIDENTS_DIR).exists()
+
+
+def test_setup_and_recovery_failures_are_both_visible(fixture_repo, monkeypatch):
+    def broken_build(mode, *, datahub):
+        raise RuntimeError(f"{mode} build failed")
+
+    monkeypatch.setattr(harness, "_rebuild", broken_build)
+    scenario = replace(SCENARIOS[OFFLINE], mode="healthy", runner=_no_call)
+    result = harness.run_scenario(scenario)
+    assert result.status.startswith("error: fixture reset failed: healthy build failed")
+    assert "fixture cleanup failed: incident build failed" in result.status
+    assert not result.checks
+
+
+def test_setup_failure_has_no_authority_over_concurrent_edits(fixture_repo, monkeypatch):
+    def interrupted_build(mode, *, datahub):
+        assert mode == "healthy"
+        fixture_repo.sql.write_text("user edit\n")
+        raise RuntimeError("build interrupted")
+
+    monkeypatch.setattr(harness, "_rebuild", interrupted_build)
+    scenario = replace(SCENARIOS[OFFLINE], mode="healthy", runner=_no_call)
+    result = harness.run_scenario(scenario)
+    assert "fixture cleanup failed: transform edits appeared" in result.status
+    assert fixture_repo.sql.read_text() == "user edit\n"
 
 
 def test_cleanup_error_overrides_a_pass_and_retains_checks(fixture_repo, monkeypatch):
@@ -139,21 +230,78 @@ def test_cleanup_error_overrides_a_pass_and_retains_checks(fixture_repo, monkeyp
     assert result.checks == {"ok": True}
 
 
-def test_crash_recovery_only_removes_changes_after_a_clean_start(fixture_repo, monkeypatch):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_crash_recovery_only_removes_a_recorded_worker_change(fixture_repo, monkeypatch, recorded):
+    from blackbox import repair
+    from blackbox.models import IncidentState
+    from blackbox.store import IncidentStore
+
     monkeypatch.setenv("BLACKBOX_CREATE_PR", "true")
+    monkeypatch.setattr(repair, "REPO_ROOT", fixture_repo.root)
+    monkeypatch.setattr(settings, "transforms_dir", fixture_repo.sql.parent)
+    out_path = fixture_repo.root / "result.json"
 
     def timeout(cmd, env, timeout):
         assert env["BLACKBOX_CREATE_PR"] == "false"
         assert env["BLACKBOX_DISABLE_DATAHUB"] == "true"
-        fixture_repo.sql.write_text("trial patch")
+        if recorded:
+            patch = repair.propose_patch("pipeline/transforms/orders.sql", "trial patch", "test")
+            patch.status = "testing"
+            IncidentStore(harness.trial_incidents(out_path)).save(IncidentState(report_text="test", patch=patch))
+        fixture_repo.sql.write_text("trial patch\n")
         fixture_repo.sql.with_suffix(".sql.orig").write_text("select 1\n")
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(run_evals, "_worker_exit", timeout)
-    result = run_evals._run_one(OFFLINE, 1, True, fixture_repo.root / "result.json", 2)
+    result = run_evals._run_one(OFFLINE, 1, True, out_path, 2)
+    assert result["status"].startswith("error: timeout")
+    assert harness.git_transforms_unchanged() is recorded
+    assert fixture_repo.sql.read_text() == ("select 1\n" if recorded else "trial patch\n")
+    if not recorded:
+        assert "cleanup failed" in result["status"]
+        assert fixture_repo.sql.with_suffix(".sql.orig").exists()
+
+
+@pytest.mark.parametrize("phase", ["preflight", "regenerated", "cleaned"])
+def test_timeout_with_clean_sql_restores_only_an_owned_fixture(fixture_repo, monkeypatch, phase):
+    out = fixture_repo.root / "control.json"
+    folder = harness.trial_incidents(out)
+
+    def timeout(cmd, env, timeout):
+        folder.mkdir()  # Starting a worker alone is insufficient reason to regenerate data.
+        if phase != "preflight":
+            with monkeypatch.context() as worker:
+                worker.setattr(harness, "INCIDENTS_DIR", folder)
+                harness.reset_environment("healthy", datahub=False)
+                if phase == "cleaned":
+                    harness.restore_environment(datahub=False)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(run_evals, "_worker_exit", timeout)
+    result = run_evals._run_one("control_no_incident", 1, False, out, 2)
     assert result["status"].startswith("error: timeout")
     assert harness.git_transforms_unchanged()
-    assert fixture_repo.sql.read_text() == "select 1\n"
+    assert not harness.fixture_marker(folder).exists()
+    assert ("DataHub cleanup unconfirmed" in result["status"]) == (phase == "regenerated")
+    if phase != "preflight":
+        assert len(fixture_repo.pipeline) == 4  # Exactly one restore, including on timeout.
+        assert fixture_repo.pipeline[-2:] == [
+            ["pipeline/generate_sources.py", "--mode", "incident"],
+            ["pipeline/run.py"],
+        ]
+    else:
+        assert not fixture_repo.pipeline
+
+
+def test_old_run_marker_does_not_authorize_recovery(fixture_repo, monkeypatch):
+    out = fixture_repo.root / "old.json"
+    marker = harness.fixture_marker(harness.trial_incidents(out))
+    marker.parent.mkdir()
+    marker.touch()
+    monkeypatch.setattr(run_evals, "_worker_exit", _no_call)
+    result = run_evals._run_one(OFFLINE, 1, True, out, 2)
+    assert result["status"].startswith("error: worker evidence directory already exists")
+    assert marker.exists() and not fixture_repo.pipeline
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process group behavior")
