@@ -355,6 +355,26 @@ def test_worker_overrides_publication_and_isolates_its_store(fixture_repo, monke
     assert json.loads(out.read_text())["disable_datahub"] is True
 
 
+@pytest.mark.parametrize("kind", ["report", "records", "link"])
+def test_direct_worker_requires_a_fresh_result(fixture_repo, monkeypatch, kind):
+    out = fixture_repo.root / "result.json"
+    existing = fixture_repo.root / "history"
+    existing.write_text("keep this record")
+    if kind == "report":
+        out.write_text("older result")
+    elif kind == "records":
+        harness.trial_incidents(out).mkdir()
+    else:
+        out.symlink_to(existing)
+    monkeypatch.setattr(harness, "run_scenario", _no_call)
+    with pytest.raises(SystemExit) as stopped:
+        run_one.main([OFFLINE, "--out", str(out)])
+    assert stopped.value.code == 2
+    assert existing.read_text() == "keep this record"
+    if kind == "report":
+        assert out.read_text() == "older result"
+
+
 def test_preloaded_publication_setting_blocks_direct_execution(fixture_repo, monkeypatch):
     monkeypatch.setattr(settings, "blackbox_create_pr", True)
     result = harness.run_scenario(replace(SCENARIOS[OFFLINE], runner=_no_call))

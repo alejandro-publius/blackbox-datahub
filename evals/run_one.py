@@ -51,7 +51,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Set these before the first blackbox import, including for standalone invocations.
     out_path = Path(args.out)
-    harness.INCIDENTS_DIR = harness.trial_incidents(out_path)
+    evidence = harness.trial_incidents(out_path)
+    if any(path.exists() or path.is_symlink() for path in (out_path, evidence)):
+        parser.error("Use a fresh result path and evidence directory for each trial")
+    harness.INCIDENTS_DIR = evidence
     os.environ["INCIDENTS_DIR"] = str(harness.INCIDENTS_DIR)
     disable_datahub = args.disable_datahub or scenario.disable_datahub or not scenario.requires_datahub
     if disable_datahub:
@@ -67,7 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     payload["description"] = scenario.description
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2, default=str) + "\n")
+    with out_path.open("x", encoding="utf-8") as output:
+        output.write(json.dumps(payload, indent=2, default=str) + "\n")
     print(f"[{result.scenario}] {result.status} ({result.wall_time_s}s) -> {out_path}")
     return 0 if result.status == "passed" else 1
 
