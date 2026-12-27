@@ -3,7 +3,9 @@ evidence come from here (or DataHub) — never from LLM text."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -91,16 +93,14 @@ def profile_column(
         ORDER BY 1 DESC, 2
     """
     with _connect() as con:
-        max_day = con.sql(f"SELECT MAX(CAST({ts_col} AS DATE)) FROM {table}").fetchone()[0]
+        change = _median_change(con, table, column, ts_col)
         rows = con.sql(q).fetchall()
     cutoff = None
-    if max_day is not None:
-        import datetime as _dt
-
-        cutoff = max_day - _dt.timedelta(days=last_days - 1)
+    if change["as_of"] is not None:
+        cutoff = dt.date.fromisoformat(change["as_of"]) - dt.timedelta(days=last_days - 1)
     out = []
     for day, seg, n, mean, median, mn, mx, null_rate in rows:
-        if cutoff is not None and day < cutoff:
+        if day is None or (cutoff is not None and day < cutoff):
             continue
         out.append(
             {
@@ -114,7 +114,43 @@ def profile_column(
                 "null_rate": null_rate,
             }
         )
-    return {"table": table, "column": column, "segment_by": segment_by, "days": out}
+    return {"table": table, "column": column, "segment_by": segment_by, **change, "days": out}
+
+
+def _median_change(con: duckdb.DuckDBPyConnection, table: str, column: str, ts_col: str) -> dict:
+    """Compare like with like on the profiled column, before any segmentation.
+
+    Use the same reference days as the executive KPI (days -35 through -8).
+    The model can change the display window or split the rows into groups,
+    but neither choice changes the reference used to authorize a diagnosis.
+    Identifiers are validated by profile_column.
+    """
+    day, current, reference, count = con.execute(f"""
+        WITH daily AS (
+            SELECT CAST({ts_col} AS DATE) AS day, MEDIAN({column}) AS value
+            FROM {table} GROUP BY 1
+        ), latest AS (SELECT MAX(day) AS last_day FROM daily)
+        SELECT MAX(last_day),
+               MAX(value) FILTER (WHERE day = last_day),
+               MEDIAN(value) FILTER (WHERE day BETWEEN last_day - 35 AND last_day - 8),
+               COUNT(value) FILTER (WHERE day BETWEEN last_day - 35 AND last_day - 8)
+        FROM daily CROSS JOIN latest
+    """).fetchone()
+    ratio = None
+    if (
+        count == 28 and current is not None and reference is not None
+        and math.isfinite(reference) and reference > 0
+    ):
+        candidate = current / reference
+        if math.isfinite(candidate):
+            ratio = candidate
+    return {
+        "as_of": str(day) if day is not None else None,
+        "daily_median": current,
+        "reference_daily_median": reference,
+        "reference_days": count,
+        "median_ratio": ratio,
+    }
 
 
 def compare_to_baseline(last_days: int = 10) -> dict[str, Any]:

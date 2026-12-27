@@ -113,6 +113,7 @@ def _blamed_most_upstream(rc) -> bool:
 # 1 & 5. positive_incident / positive_incident_repeat
 # ---------------------------------------------------------------------------
 def _grade_positive(state) -> Outcome:
+    from blackbox.agent.evidence import diagnosis_supported
     from blackbox.models import IncidentStage
     from blackbox.verification import repair_passed
 
@@ -156,9 +157,7 @@ def _grade_positive(state) -> Outcome:
 
     out.metrics["evidence_by_source"] = dict(Counter(e.source for e in state.evidence))
     has_datahub_lineage = any(e.source == "datahub" and e.kind == "lineage" for e in state.evidence)
-    cited = [state.evidence_by_id(i) for i in (rc.evidence_ids if rc else [])]
-    cited_quant = any(c and c.kind in ("profile", "baseline_comparison") for c in cited)
-    out.checks["evidence_coverage"] = has_datahub_lineage and cited_quant
+    out.checks["evidence_coverage"] = has_datahub_lineage and diagnosis_supported(state)
 
     wb = state.writeback
     out.checks["writeback_done"] = bool(wb and wb.status == "complete" and wb.incident_urn)

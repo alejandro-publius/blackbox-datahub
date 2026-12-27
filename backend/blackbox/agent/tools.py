@@ -20,6 +20,7 @@ from ..models import (
     IncidentState,
 )
 from ..store import IncidentStore
+from .evidence import ANOMALY_RATIO_THRESHOLD, all_clear_problem, confirmation_problems
 
 MAX_RESULT_CHARS = 9000
 
@@ -70,7 +71,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "profile_column",
-        "description": "Per-day distribution stats (count/mean/median/min/max/null-rate) for a numeric column of a warehouse table, optionally segmented by a categorical column. Table names are schema-qualified (e.g. staging.stg_orders).",
+        "description": "Daily stats for one numeric column on a schema-qualified table. median_ratio compares the latest unsegmented median with the median of 28 daily medians (days -35 to -8). Segments and last_days affect only the displayed rows.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -139,7 +140,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "confirm_root_cause",
-        "description": "Declare the confirmed root cause. asset_urn must be the MOST UPSTREAM asset where the defect enters the pipeline (the true origin, not where it becomes visible). Requires cited evidence: at least one DataHub lineage/metadata item AND one quantitative item (profile or baseline comparison) that names the blamed field. Rejected otherwise.",
+        "description": "Declare the confirmed root cause. asset_urn must be the MOST UPSTREAM asset where the defect enters the pipeline (the true origin, not where it becomes visible). Cite a DataHub dataset or lineage result naming the asset and a profile_column result for its exact field showing an anomalous median_ratio on the KPI day.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -154,7 +155,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "declare_no_incident",
-        "description": "Conclude the reported symptom is NOT a data incident. Requires cited quantitative evidence showing metrics within normal range.",
+        "description": "Conclude the reported symptom is NOT a data incident. Cite get_metric_history or compare_to_baseline. The initial KPI, invariant suite and recorded baseline comparisons must support the all-clear.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -196,41 +197,6 @@ LAYER_BY_PREFIX = [
     ("dim_", "marts"),
     ("exec_", "metric"),
 ]
-
-# Same "anomalous" cutoff t_compare_to_baseline already uses to flag a day (see
-# `anomalous = [... revenue_ratio > 1.5]` below). A ratio-like field further from
-# 1.0 than this, in either direction, reads as an anomaly; anything closer reads
-# as normal. Reused here so confirm_root_cause / declare_no_incident can check
-# that cited evidence actually agrees with the claim it's cited for, instead of
-# merely mentioning the right names.
-ANOMALY_RATIO_THRESHOLD = 1.5
-
-
-def _evidence_is_anomalous(data: Any, threshold: float = ANOMALY_RATIO_THRESHOLD) -> bool:
-    """True if some ratio-like numeric field nested in `data` (e.g. anomaly_ratio,
-    revenue_ratio, median_ratio, aov_ratio) is further from 1.0 than `threshold`
-    in either direction. Used to tell contradictory evidence apart from
-    supporting evidence: a citation that never puts a ratio outside the normal
-    band cannot substantiate an incident, and one that does cannot substantiate
-    "no incident"."""
-
-    def walk(node: Any) -> bool:
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if (
-                    isinstance(k, str)
-                    and k.lower().endswith("ratio")
-                    and isinstance(v, (int, float))
-                    and not isinstance(v, bool)
-                    and (v > threshold or v < 1.0 / threshold)
-                ):
-                    return True
-            return any(walk(v) for v in node.values())
-        if isinstance(node, list):
-            return any(walk(item) for item in node)
-        return False
-
-    return walk(data)
 
 
 def infer_layer(name: str) -> str:
@@ -369,6 +335,8 @@ class ToolExecutor:
     # --------------------------------------------------------------- dispatch
 
     def dispatch(self, name: str, args: dict[str, Any]) -> str:
+        if self.finished or self.state.stage in (IncidentStage.FAILED, IncidentStage.NO_INCIDENT):
+            return self._result({"error": "this investigation has ended"})
         try:
             handler = getattr(self, f"t_{name}", None)
             if handler is None:
@@ -466,10 +434,14 @@ class ToolExecutor:
 
     def t_compare_to_baseline(self, last_days: int = 10) -> Any:
         res = warehouse.compare_to_baseline(last_days=last_days)
-        anomalous = [c["day"] for c in res["comparisons"] if c["revenue_ratio"] and c["revenue_ratio"] > 1.5]
+        anomalous = [
+            c["day"] for c in res["comparisons"]
+            if c["revenue_ratio"] is not None
+            and not 1 / ANOMALY_RATIO_THRESHOLD <= c["revenue_ratio"] <= ANOMALY_RATIO_THRESHOLD
+        ]
         ev = self._record(
             "baseline_comparison", "warehouse", f"Baseline comparison (last {last_days} days)",
-            f"days over 1.5x baseline: {anomalous or 'none'}", res,
+            f"days outside normal revenue range: {anomalous or 'none'}", res,
         )
         self._maybe_evidence_stage()
         return {"evidence_id": ev.id, **res}
@@ -561,44 +533,11 @@ class ToolExecutor:
         cited = [self.state.evidence_by_id(e) for e in evidence_ids]
         if any(c is None for c in cited):
             return {"error": "one or more evidence_ids do not exist"}
-        kinds = {c.kind for c in cited}
-        sources = {c.source for c in cited}
-        problems = []
-        if not kinds & {"profile", "baseline_comparison"}:
-            problems.append("no quantitative evidence (profile/baseline_comparison) cited")
-        # DataHub-grounding requirements are relaxed when the metadata service is
-        # down (ablation mode) so the gate measures evidence quality, not merely
-        # DataHub availability — the ablation eval grades accuracy separately.
-        if not settings.blackbox_disable_datahub:
-            if "datahub" not in sources:
-                problems.append("no DataHub metadata/lineage evidence cited")
-            if self.state.node(asset_urn) is None:
-                problems.append(
-                    f"{asset_urn} is not in the traversed lineage graph — traverse lineage first"
-                )
-        quant = [c for c in cited if c.kind in ("profile", "baseline_comparison")]
-        if quant and field:
-            blob = json.dumps([c.data for c in quant], default=str).lower()
-            if field.lower() not in blob:
-                problems.append(
-                    f"cited quantitative evidence never references field {field!r} — "
-                    "profile the blamed column itself"
-                )
-            asset_name = asset_urn.split(",")[-2] if "," in asset_urn else asset_urn
-            if asset_name.lower() not in blob:
-                problems.append(
-                    f"cited quantitative evidence never references the blamed asset "
-                    f"{asset_name!r} — profile the blamed asset's own column"
-                )
-        # Naming the right field/asset isn't enough — the cited numbers must
-        # actually show a deviation, or the citation is contradictory: evidence
-        # that reads as normal cannot confirm an incident.
-        if quant and not any(_evidence_is_anomalous(c.data) for c in quant):
-            problems.append(
-                "cited quantitative evidence shows no anomaly (every ratio-like value is within "
-                f"{1.0 / ANOMALY_RATIO_THRESHOLD:.2f}x-{ANOMALY_RATIO_THRESHOLD:.1f}x of normal) — "
-                "it contradicts the root cause it's cited to support"
-            )
+        if self.state.root_cause is not None or not self.state.can_advance_to(IncidentStage.ROOT_CAUSE_CONFIRMED):
+            return {"error": "cannot replace a confirmed or terminal diagnosis"}
+        problems = confirmation_problems(
+            self.state, cited, asset_urn, field, require_datahub=not settings.blackbox_disable_datahub
+        )
         if problems:
             return {"error": "root cause NOT accepted: " + "; ".join(problems)}
         from ..models import RootCause
@@ -614,7 +553,7 @@ class ToolExecutor:
             if h.target_urn == asset_urn and h.status != "eliminated":
                 h.status = "confirmed"
                 h.confidence = max(h.confidence, 0.95)
-        # raise a real ACTIVE incident in DataHub the moment the cause is proven
+        # DataHub records the supported diagnosis. The repair still needs review.
         try:
             from ..datahub import writeback as wb_mod
 
@@ -629,20 +568,8 @@ class ToolExecutor:
         cited = [self.state.evidence_by_id(e) for e in evidence_ids]
         if any(c is None for c in cited) or not cited:
             return {"error": "declare_no_incident requires valid evidence_ids"}
-        quant = [c for c in cited if c.kind in ("baseline_comparison", "profile")]
-        if not quant:
-            return {"error": "cite quantitative evidence (baseline comparison / profile) showing normal ranges"}
-        # Citing quantitative evidence isn't enough — it has to actually show
-        # normal ranges. Evidence that itself contains an anomalous ratio
-        # contradicts "no incident" and must not pass.
-        anomalous = [c for c in quant if _evidence_is_anomalous(c.data)]
-        if anomalous:
-            return {
-                "error": "declare_no_incident NOT accepted: cited evidence "
-                f"({', '.join(c.id for c in anomalous)}) shows an anomalous ratio-like value "
-                f"(outside {1.0 / ANOMALY_RATIO_THRESHOLD:.2f}x-{ANOMALY_RATIO_THRESHOLD:.1f}x) — "
-                "it contradicts the no-incident conclusion it's cited to support"
-            }
+        if problem := all_clear_problem(self.state, cited):
+            return {"error": f"declare_no_incident NOT accepted: {problem}"}
         self.state.stage = IncidentStage.NO_INCIDENT
         self.state.final_summary = reasoning
         for n in self.state.nodes:
@@ -654,6 +581,10 @@ class ToolExecutor:
     def t_propose_repair(self, file: str, new_content: str, reasoning: str) -> Any:
         if self.state.root_cause is None:
             return {"error": "confirm_root_cause before proposing a repair"}
+        if self.state.stage not in (
+            IncidentStage.ROOT_CAUSE_CONFIRMED, IncidentStage.REPAIR_GENERATED, IncidentStage.REPAIR_TESTING
+        ):
+            return {"error": "cannot propose a repair after a terminal decision"}
         if not self.allow_repair:
             return {
                 "error": "repair phase not yet authorized by the operator — summarize the confirmed "
